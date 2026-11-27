@@ -1,6 +1,16 @@
+#include <WiFi.h>          //https://github.com/esp8266/Arduino
 
+#include "web_server.h"   //tideClock webserver
 
-#include <WiFi.h>
+//needed for library
+#include <DNSServer.h>
+#include <WebServer.h>
+#include <WiFiManager.h>          //https://github.com/tzapu/WiFiManager
+
+//for LED status
+#include <Ticker.h>
+Ticker ticker;
+
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>   // ArduinoJson v7 requis (JsonDocument)
@@ -9,7 +19,7 @@
 #include <Preferences.h>
 #include <time.h>
 
-#include "web_server.h"
+
 
 // library for stepper motor : board Espressif Lolin32 lite v3.3.12
 #include "FastAccelStepper.h" //https://github.com/gin66/FastAccelStepper/tree/master
@@ -32,13 +42,11 @@ long logStepperPosition = 0;
 unsigned long lastLedToggle = 0;
 
 // --- Wi-Fi Configuration ---
-String wifiSsid = "";
-String wifiPassword = "";
 const unsigned long WIFI_CHECK_INTERVAL_MS = 30000UL;
 unsigned long lastWifiCheck = 0;
 
 // --- API Maree ---
-const char* apiKey = "0ae3b_YOUR_API_KEY_49aaf"; //https://api-maree.fr/ --> for French Atlantic tides
+const char* apiKey = "0ae_YOUR-API-KEY_9aaf"; //https://api-maree.fr/ --> for French Atlantic tides
 const char* siteId = "boucau-bayonne-biarritz";
 //attibution : Données de marée fournies par api-maree.fr sous licence CC BY, calculées à partir de composantes harmoniques Ifremer / PREVIMER, elles-mêmes sous licence CC BY.
 const unsigned long API_RETRY_INTERVAL_MS = 10UL * 60UL * 1000UL; // retry every 10 min on failure
@@ -57,7 +65,7 @@ unsigned long lastApiAttempt = 0;
 // Configuration PWM LEDC (Compatible ESP32 Core v3.x)
 const int LEDC_FREQ = 5000;     // 5 kHz
 const int LEDC_RES = 8;         // Résolution 8 bits (0 - 255)
-const int LED_BRIGHTNESS = 64;  // Intensity  (~25% de 255)
+const int LED_BRIGHTNESS = 200;  // Intensity  (~25% de 255)
 
 // --- Instances FastAccelStepper ---
 FastAccelStepperEngine engine;
@@ -139,6 +147,22 @@ void handleLedBlink();
 int getCurrentRungFromPosition();
 void setRungPosition(int targetRung);
 
+void tick()
+{
+  //toggle state
+  int state = digitalRead(LED_PIN);  // get the current state of LED pin
+  digitalWrite(LED_PIN, !state);     // set pin to the opposite state
+}
+
+//gets called when WiFiManager enters configuration mode
+void configModeCallback (WiFiManager *myWiFiManager) {
+  Serial.println("Entered config mode");
+  Serial.println(WiFi.softAPIP());
+  //if you used auto generated SSID, print it
+  Serial.println(myWiFiManager->getConfigPortalSSID());
+  //entered config mode, make led toggle faster
+  ticker.attach(0.2, tick);
+}
 // =========================================================================
 // SETUP
 // =========================================================================
@@ -177,8 +201,7 @@ void setup() {
   }
 
   preferences.begin("tideClock", false);
-  wifiSsid = preferences.getString("ssid", "YOUR_SSID");
-  wifiPassword = preferences.getString("password", "YOUR_PASSWORD");
+  
 
   loadCalibrationFromFlash();
 
@@ -192,17 +215,34 @@ void setup() {
   WiFi.setAutoReconnect(true);
 
   // 2. Connection to Wi-Fi
-  WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
-  unsigned long startTime = millis();
-  while ((WiFi.status() != WL_CONNECTED) && (millis() - startTime < 15000UL)) {
-    delay(500);
-    Serial.print(".");
+   // start ticker with 0.5 because we start in AP mode and try to connect
+  ticker.attach(0.6, tick);
+
+  //WiFiManager
+  //Local intialization. Once its business is done, there is no need to keep it around
+  WiFiManager wifiManager;
+  //reset settings - for testing
+  //wifiManager.resetSettings();
+
+  //set callback that gets called when connecting to previous WiFi fails, and enters Access Point mode
+  wifiManager.setAPCallback(configModeCallback);
+wifiManager.setConfigPortalTimeout(180);
+  //fetches ssid and pass and tries to connect
+  //if it does not connect it starts an access point with the specified name
+  //here  "AutoConnectAP"
+  //and goes into a blocking loop awaiting configuration
+  if (!wifiManager.autoConnect("tide clock config")) {
+    Serial.println("failed to connect and hit timeout");
+    //reset and try again, or maybe put it to deep sleep
+    ESP.restart();
+    delay(1000);
   }
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\nWi-Fi connected ! IP : " + WiFi.localIP().toString());
-  } else {
-    Serial.println("\n[WIFI] Connection failed. Will retry in background.");
-  }
+
+  //if you get here you have connected to the WiFi
+  Serial.println("connected...yeey :)");
+  ticker.detach();
+  //keep LED on
+  digitalWrite(LED_PIN, HIGH);
 
   // 3. DNS local mDNS (http://tide.local)
   if (MDNS.begin("tide")) {
@@ -285,7 +325,7 @@ void handleWifi() {
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("[WIFI] Disconnected -> reconnecting...");
-    WiFi.reconnect();
+    ESP.restart();
   }
 }
 
