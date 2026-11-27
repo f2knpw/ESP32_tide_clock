@@ -1,0 +1,166 @@
+#include "web_server.h"
+#include <WiFi.h>
+
+WebServer tideServer(80);
+
+// Déclaration de l'énumération conforme
+enum SystemState {
+  STATE_IDLE,           // Attente
+  STATE_NORMAL,         // Mode régulation horaire normale
+  STATE_DRAINING_ZERO,  // En cours de vidage (recherche du zéro physique)
+  STATE_CALIBRATING     // En cours de calibration étape par étape
+};
+
+// Références aux variables et fonctions globales du .ino
+extern SystemState currentState;
+extern int currentCalibrationRung;
+extern int getCurrentRungFromPosition();
+extern void processCalibrationCommand(String command);
+extern void setRungPosition(int rung); // Fonction pour définir manuellement le barreau courant
+
+// Interface Web HTML
+const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>tide clock control</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; text-align: center; }
+    .card { background: #1e293b; max-width: 500px; margin: 0 auto 20px; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3); }
+    h1 { font-size: 1.4rem; color: #38bdf8; margin-top: 0; }
+    h2 { font-size: 1.1rem; color: #94a3b8; border-bottom: 1px solid #334155; padding-bottom: 8px; }
+    .btn { background: #0284c7; color: white; border: none; padding: 12px 20px; margin: 6px; border-radius: 8px; font-size: 1rem; font-weight: bold; cursor: pointer; transition: background 0.2s; min-width: 130px; }
+    .btn:hover { background: #0369a1; }
+    .btn-danger { background: #dc2626; } .btn-danger:hover { background: #b91c1c; }
+    .btn-success { background: #16a34a; } .btn-success:hover { background: #15803d; }
+    .btn-warning { background: #d97706; } .btn-warning:hover { background: #b45309; }
+    .status { font-weight: bold; padding: 6px 12px; border-radius: 6px; display: inline-block; background: #334155; color: #38bdf8; }
+    .input-rung { padding: 10px; width: 80px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: white; text-align: center; font-size: 1rem; font-weight: bold; margin-right: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>tide clock</h1>
+    <p>IP : <span id="ip-info" class="status">loading...</span></p>
+    <p>status : <span id="sys-state" class="status">loading...</span></p>
+    <p>ladder rung : <span id="rung-info" class="status">-</span></p>
+  </div>
+
+  <div class="card">
+    <h2>1. Homing (empty water and click ok when done)</h2>
+    <button class="btn btn-warning" onclick="sendCmd('CALIB:START')">empty water</button>
+    <button class="btn btn-success" onclick="sendCmd('EMPTY_OK')">Ok empty</button>
+  </div>
+
+  <div class="card">
+    <h2>2. Select Mode</h2>
+    <button class="btn btn-success" onclick="sendCmd('SYS:START_NORMAL')">Start Normal Mode</button>
+    <button class="btn btn-warning" onclick="sendCmd('CALIB:BEGIN_STEPS')">Start Calibration</button>
+  </div>
+
+  <div class="card">
+    <h2>3. Calibration (fill/stop/empty checking ladder rungs)</h2>
+    
+    <button class="btn" onclick="sendCmd('PUMP:UP')">Fill ▲</button>
+    <button class="btn btn-danger" onclick="sendCmd('PUMP:STOP')">STOP █</button>
+    <button class="btn" onclick="sendCmd('PUMP:DOWN')">Empty ▼</button>
+    <br><br>
+    <button class="btn btn-success" onclick="sendCmd('CALIB:NEXT')">Valid & next rung</button>
+    <button class="btn btn-danger" onclick="sendCmd('CALIB:END')">Cancel Calibration</button>
+  </div>
+
+  <div class="card">
+    <h2>4. Set current rung (bypass homing)</h2>
+    <input type="number" id="rung-input" min="0" max="24" value="0" class="input-rung">
+    <button class="btn btn-success" onclick="setRung()">Set Position</button>
+  </div>
+
+  <script>
+    function sendCmd(cmd) {
+      fetch('/api/command?cmd=' + encodeURIComponent(cmd))
+        .then(res => res.text())
+        .catch(err => console.error('Erreur :', err));
+    }
+
+    function setRung() {
+      let r = document.getElementById('rung-input').value;
+      if (r !== "") {
+        sendCmd('SET_RUNG:' + r);
+      }
+    }
+
+    function updateStatus() {
+      fetch('/api/status')
+        .then(res => res.json())
+        .then(data => {
+          document.getElementById('ip-info').innerText = data.ip;
+          document.getElementById('sys-state').innerText = data.state;
+          document.getElementById('rung-info').innerText = data.rung + ' / 24';
+        })
+        .catch(err => console.error('Erreur status :', err));
+    }
+
+    setInterval(updateStatus, 1000);
+    updateStatus();
+  </script>
+</body>
+</html>
+)rawliteral";
+
+void handleRoot() {
+  tideServer.send_P(200, "text/html", HTML_INTERFACE);
+}
+
+void handleCommand() {
+  if (tideServer.hasArg("cmd")) {
+    String command = tideServer.arg("cmd");
+    Serial.print("[WEB RX] Commande reçue : ");
+    Serial.println(command);
+
+    if (command.startsWith("SET_RUNG:")) {
+      int targetRung = command.substring(9).toInt();
+      setRungPosition(targetRung);
+    } else {
+      processCalibrationCommand(command);
+    }
+
+    tideServer.send(200, "text/plain", "OK");
+  } else {
+    tideServer.send(400, "text/plain", "Missing cmd parameter");
+  }
+}
+
+void handleStatus() {
+  String stateStr = "INCONNU";
+  switch(currentState) {
+    case STATE_IDLE:           stateStr = "IDLE"; break;
+    case STATE_NORMAL:         stateStr = "RUNNING"; break;
+    case STATE_DRAINING_ZERO:  stateStr = "HOMING"; break;
+    case STATE_CALIBRATING:    stateStr = "CALIBRATION ON"; break;
+  }
+
+  // Utilisation de la position dynamique du moteur
+  int activeRung = getCurrentRungFromPosition();
+
+  String json = "{";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+  json += "\"state\":\"" + stateStr + "\",";
+  json += "\"rung\":" + String(activeRung);
+  json += "}";
+
+  tideServer.send(200, "application/json", json);
+}
+
+void setupWebServer() {
+  tideServer.on("/", handleRoot);
+  tideServer.on("/api/command", handleCommand);
+  tideServer.on("/api/status", handleStatus);
+  tideServer.begin();
+  Serial.println("Http Web server started.");
+}
+
+void handleWebServer() {
+  tideServer.handleClient();
+}
