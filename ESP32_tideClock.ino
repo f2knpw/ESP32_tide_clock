@@ -46,7 +46,7 @@ const unsigned long WIFI_CHECK_INTERVAL_MS = 30000UL;
 unsigned long lastWifiCheck = 0;
 
 // --- API Maree ---
-const char* apiKey = "0ae_YOUR-API-KEY_9aaf"; //https://api-maree.fr/ --> for French Atlantic tides
+const char* apiKey = "0ae_your_API_KEY_49aaf"; //https://api-maree.fr/ --> for French Atlantic tides
 const char* siteId = "boucau-bayonne-biarritz";
 //attibution : Données de marée fournies par api-maree.fr sous licence CC BY, calculées à partir de composantes harmoniques Ifremer / PREVIMER, elles-mêmes sous licence CC BY.
 const unsigned long API_RETRY_INTERVAL_MS = 10UL * 60UL * 1000UL; // retry every 10 min on failure
@@ -72,12 +72,13 @@ FastAccelStepperEngine engine;
 FastAccelStepper *stepper1 = NULL;
 FastAccelStepper *stepper2 = NULL;
 
-// --- Speeds ---
-const uint32_t ABSOLUTE_MAX_SPEED     = 20000;
-const uint32_t DRAIN_SPEED            = 18000;
-const uint32_t CALIB_SPEED            = 10000;
+// --- Speeds & Tide Update Timing ---
+const uint32_t ABSOLUTE_MAX_SPEED     = 10000;
+const uint32_t DRAIN_SPEED            = 10000; //almost 3h to fully drain the rock
+const uint32_t CALIB_SPEED            = 10000; // 1 rung needs 3300 steps/s speed 
 const uint32_t MOTOR_ACCEL            = 3000;
-const float NORMAL_MOVE_DURATION_S = 3100.0f;   // time to reach the H+1 level (3600 for a smooth move over the hour)
+const unsigned long TIDE_UPDATE_MINUTES = 10UL; // update interval (minutes)
+const float UPDATE_PERCENT            = 50.0f; // % of this interval to fill (needed to compute speed)
 
 // --- state machine and Calibration ---
 enum SystemState {
@@ -108,7 +109,7 @@ long drainStartPos = 0;
 // --- Clock & System ---
 bool isTimeAvailable = false;
 int lastFetchedDay = -1;
-int lastFetchedHour = -1;
+unsigned long lastUpdateMinutesKey = 0xFFFFFFFFUL;
 
 Preferences preferences;
 WiFiClientSecure secureClient;
@@ -119,6 +120,7 @@ float hourlyWaterLevels[LEVEL_SLOTS];
 bool hourlyLevelsValid = false;
 
 // --- functions Declarations ---
+void setDriversEnabled(bool enabled);
 void setDualPumpsSpeed(uint32_t speed);
 void stopDualPumps();
 void processCalibrationCommand(String command);
@@ -140,6 +142,7 @@ bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coef
 float convertHeightToRungIndex(float height);
 long convertFractionalRungToAbsoluteSteps(float fractionalRung);
 long convertRungToAbsoluteSteps(int targetRung);
+float getInterpolatedWaterLevelAtMinutes(float totalMinutes);
 void updateCurrentTideLevel();
 void handleTideSchedule();
 void handleWifi();
@@ -183,7 +186,7 @@ void setup() {
 
   // Steppers Initialisation via FastAccelStepper Engine
   pinMode(ENABLE_PIN, OUTPUT);
-  digitalWrite(ENABLE_PIN, LOW); // Activate drivers
+  setDriversEnabled(false); // Disabled at startup until a motion is requested
 
   engine.init();
   stepper1 = engine.stepperConnectToPin(STEP1_PIN);
@@ -201,7 +204,7 @@ void setup() {
   }
 
   preferences.begin("tideClock", false);
-  
+  //preferences.clear();
 
   loadCalibrationFromFlash();
 
@@ -226,7 +229,7 @@ void setup() {
 
   //set callback that gets called when connecting to previous WiFi fails, and enters Access Point mode
   wifiManager.setAPCallback(configModeCallback);
-wifiManager.setConfigPortalTimeout(180);
+  wifiManager.setConfigPortalTimeout(180);
   //fetches ssid and pass and tries to connect
   //if it does not connect it starts an access point with the specified name
   //here  "AutoConnectAP"
@@ -239,10 +242,11 @@ wifiManager.setConfigPortalTimeout(180);
   }
 
   //if you get here you have connected to the WiFi
-  Serial.println("connected...yeey :)");
+  Serial.print("connected to wifi: ");
+  Serial.println (WiFi.SSID());
+  Serial.println(" ");
   ticker.detach();
-  //keep LED on
-  digitalWrite(LED_PIN, HIGH);
+ 
 
   // 3. DNS local mDNS (http://tide.local)
   if (MDNS.begin("tide")) {
@@ -271,7 +275,7 @@ wifiManager.setConfigPortalTimeout(180);
   // Resume NORMAL mode automatically if the system was running before the reset
   if (restored && rtcWasNormal == 1) {
     currentState = STATE_NORMAL;
-    lastFetchedHour = -1; // force a tide update on the first loop
+    lastUpdateMinutesKey = 0xFFFFFFFFUL; // force a tide update on the first loop
     Serial.println("[SYSTEM] Resuming NORMAL mode after reset.");
   }
   logStepperPosition = millis();
@@ -288,7 +292,7 @@ void loop() {
   if (currentState == STATE_DRAINING_ZERO) {
     handleLedBlink();
   } else {
-    digitalWrite(LED_PIN, LOW);
+    digitalWrite(LED_PIN, HIGH);
   }
 
   // Vérification de la fin du vidage d'urgence (géré de manière non bloquante en arrière-plan)
@@ -296,7 +300,7 @@ void loop() {
     if (labs(stepper1->getCurrentPosition() - drainStartPos) >= drainTargetSteps) {
       confirmPhysicalZero();
       currentState = STATE_NORMAL;
-      lastFetchedHour = -1; // force a tide update
+      lastUpdateMinutesKey = 0xFFFFFFFFUL; // force a tide update
       Serial.println("[SYSTEM] Emergency draining finished. Homing/Zero calibrated -> Switch to NORMAL MODE.");
     }
   }
@@ -306,10 +310,22 @@ void loop() {
     savePositionsToRTC();
   }
 
-  // tide data refresh + hourly update (no blocking HTTP while pumps are in manual motion)
+  // tide data refresh + periodic update (no blocking HTTP while pumps are in manual motion)
   if (currentState == STATE_NORMAL || currentState == STATE_IDLE) {
     handleTideSchedule();
   }
+
+  bool motorsMoving = (stepper1 && stepper1->isRunning()) || (stepper2 && stepper2->isRunning());
+
+  if (currentState == STATE_IDLE) {
+    setDriversEnabled(false);
+  } else if (currentState == STATE_NORMAL && !motorsMoving) {
+    setDriversEnabled(false);
+  }
+}
+
+void setDriversEnabled(bool enabled) {
+  digitalWrite(ENABLE_PIN, enabled ? LOW : HIGH);
 }
 
 void handleLedBlink() {
@@ -339,13 +355,16 @@ void handleTideSchedule() {
     if (lastApiAttempt == 0 || millis() - lastApiAttempt >= API_RETRY_INTERVAL_MS) {
       Serial.println("\n[NTP] New day / missing data : Api maree --> update tides.");
       if (refreshTideData()) {
-        lastFetchedHour = -1; // force an update with the new data
+        lastUpdateMinutesKey = 0xFFFFFFFFUL; // force an update with the new data
       }
     }
   }
 
-  if (currentState == STATE_NORMAL && timeInfo.tm_hour != lastFetchedHour) {
-    lastFetchedHour = timeInfo.tm_hour;
+  unsigned long minutesSinceMidnight = (unsigned long)timeInfo.tm_hour * 60UL + (unsigned long)timeInfo.tm_min;
+  unsigned long currentSlotKey = ((unsigned long)timeInfo.tm_yday * 1440UL + minutesSinceMidnight) / TIDE_UPDATE_MINUTES;
+
+  if (currentState == STATE_NORMAL && currentSlotKey != lastUpdateMinutesKey) {
+    lastUpdateMinutesKey = currentSlotKey;
     updateCurrentTideLevel();
   }
 }
@@ -371,12 +390,26 @@ void savePositionsToRTC() {
   rtcWasNormal   = (currentState == STATE_NORMAL) ? 1 : 0;
   rtcMagicNumber = RTC_MAGIC_KEY;
 
-  // Log toutes les 10 secondes de la position absolue des steppers
-  if ((millis() - logStepperPosition) > 10000) {
-    int currentRung = getCurrentRungFromPosition();
-    Serial.printf("[LOG] Stepper 1 (Abs) : %ld pas | Stepper 2 (Abs) : %ld pas | Rung : %d\n", p1, p2, currentRung);
-    logStepperPosition = millis();
+  // Log toutes les 60 secondes de la position absolue des steppers
+if ((millis() - logStepperPosition) > 60000) {
+float currentRung = getFractionalRungFromPosition();
+  char timeBuffer[6] = "--:--";
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo)) {
+    strftime(timeBuffer, sizeof(timeBuffer), "%H:%M", &timeinfo);
   }
+
+//[LOG] [17:12] Steppers (Abs) : 45854408 steps  | Rung : 8.92 | Enable : 1
+  Serial.printf(
+    "[LOG] [%s] Steppers (Abs) : %ld steps  | Rung : %.2f | Enable : %d\n",
+    timeBuffer,
+    p1,
+    currentRung,
+    !digitalRead(ENABLE_PIN)
+  );
+
+  logStepperPosition = millis();
+}
 }
 
 bool restorePositionsFromRTC() {
@@ -433,6 +466,21 @@ long convertFractionalRungToAbsoluteSteps(float fractionalRung) {
   return baseSteps + lroundf(fraction * (float)currentRungSteps);
 }
 
+float getInterpolatedWaterLevelAtMinutes(float totalMinutes) {
+  if (!hourlyLevelsValid) return meanWaterLevelHeight;
+
+  if (totalMinutes <= 0.0f) return hourlyWaterLevels[0];
+  if (totalMinutes >= 1440.0f) return hourlyWaterLevels[LEVEL_SLOTS - 1];
+
+  float hourFloat = totalMinutes / 60.0f;
+  int idx0 = (int)floorf(hourFloat);
+  if (idx0 < 0) idx0 = 0;
+  if (idx0 >= LEVEL_SLOTS - 1) idx0 = LEVEL_SLOTS - 2;
+
+  float frac = hourFloat - (float)idx0;
+  return hourlyWaterLevels[idx0] + (hourlyWaterLevels[idx0 + 1] - hourlyWaterLevels[idx0]) * frac;
+}
+
 void updateCurrentTideLevel() {
   if (!isHomed || !scaleValid || !hourlyLevelsValid) {
     Serial.println("[NORMAL MODE] Update skipped (zero unknown or tide data missing).");
@@ -442,14 +490,11 @@ void updateCurrentTideLevel() {
   struct tm timeInfo;
   if (!getLocalTime(&timeInfo, 0)) return;
 
-  int currentHour = timeInfo.tm_hour;
-  int nextIndex = currentHour + 1;               // 1..24 (24 = tomorrow 00h)
-  int nextHourDisplay = nextIndex % 24;
-  
-  int nextHour = (currentHour + 1) % 24;
+  float nowMinutes = (float)(timeInfo.tm_hour * 60 + timeInfo.tm_min) + ((float)timeInfo.tm_sec / 60.0f);
+  float targetMinutes = nowMinutes + (float)TIDE_UPDATE_MINUTES;
 
-  float currentHeight = hourlyWaterLevels[currentHour];
-  float nextHeight = hourlyWaterLevels[nextHour];
+  float currentHeight = getInterpolatedWaterLevelAtMinutes(nowMinutes);
+  float nextHeight = getInterpolatedWaterLevelAtMinutes(targetMinutes);
 
   // --- LEDs following tide ---
   if (nextHeight > currentHeight) {
@@ -466,21 +511,33 @@ void updateCurrentTideLevel() {
     ledcWrite(EBB_TIDE_PIN, 0);
   }
 
-  nextHeight = hourlyWaterLevels[nextIndex];
   float nextFractionalRung = convertHeightToRungIndex(nextHeight);
   long targetSteps = convertFractionalRungToAbsoluteSteps(nextFractionalRung);
 
   long currentPosition = stepper1->getCurrentPosition();
   long deltaSteps = targetSteps - currentPosition;
-  float moveSpeed = fabsf((float)deltaSteps / NORMAL_MOVE_DURATION_S);
+
+  float moveDurationSeconds = ((float)TIDE_UPDATE_MINUTES * 60.0f) * (UPDATE_PERCENT / 100.0f);
+  if (moveDurationSeconds < 1.0f) moveDurationSeconds = 1.0f;
+
+  float moveSpeed = fabsf((float)deltaSteps / moveDurationSeconds);
   if (moveSpeed < 100.0f) moveSpeed = 100.0f;
   if (moveSpeed > ABSOLUTE_MAX_SPEED) moveSpeed = ABSOLUTE_MAX_SPEED;
 
-  Serial.printf("\n[NORMAL MODE] %02dh00 -> %02dh00 | Target (H+1) : %.3f m (Rung %.2f)\n",
-                currentHour, nextHourDisplay, nextHeight, nextFractionalRung);
-  Serial.printf("Position : %ld steps | Target : %ld steps | Speed : %.4f steps/sec\n",
-                currentPosition, targetSteps, moveSpeed);
+  char targetTimeBuffer[6] = "--:--";
+struct tm timeinfo;
+if (getLocalTime(&timeinfo)) {
+  timeinfo.tm_min += static_cast<int>(TIDE_UPDATE_MINUTES);
+  mktime(&timeinfo);
+  strftime(targetTimeBuffer, sizeof(targetTimeBuffer), "%H:%M", &timeinfo);
+}
 
+Serial.printf("\n[NORMAL MODE] +%lu min (%.1f s) | Target : %s | %.3f m (Rung %.2f)\n",
+              TIDE_UPDATE_MINUTES, moveDurationSeconds, targetTimeBuffer, nextHeight, nextFractionalRung);
+Serial.printf("Position : %ld steps | Target : %ld steps | Speed : %.4f steps/sec\n",
+              currentPosition, targetSteps, moveSpeed);
+              
+  setDriversEnabled(true);
   stepper1->setSpeedInHz((uint32_t)moveSpeed);
   stepper2->setSpeedInHz((uint32_t)moveSpeed);
   stepper1->moveTo(targetSteps);
@@ -516,6 +573,7 @@ void startEmptyingProcess() {
   drainTargetSteps = convertRungToAbsoluteSteps(TOTAL_RUNGS);
   if (drainTargetSteps <= 0) drainTargetSteps = 24000; // Security: calibration empty
 
+  setDriversEnabled(true);
   stepper1->setSpeedInHz(DRAIN_SPEED);
   stepper2->setSpeedInHz(DRAIN_SPEED);
   stepper1->moveTo(drainStartPos - drainTargetSteps);
@@ -577,7 +635,7 @@ void processCalibrationCommand(String command) {
       }
       stopDualPumps();
       currentState = STATE_NORMAL;
-      lastFetchedHour = -1; // force a tide update on the next loop
+      lastUpdateMinutesKey = 0xFFFFFFFFUL; // force a tide update on the next loop
       Serial.println("[SYSTEM] Switch to Normal MODE.");
     }
   }
@@ -597,6 +655,7 @@ void processCalibrationCommand(String command) {
       Serial.printf("[CALIB] Calibration started. Target high tide Coef 120 : rung %d/%d\n",
                     maxTargetRungCoef120, TOTAL_RUNGS);
 
+      setDriversEnabled(true);
       stepper1->setSpeedInHz(CALIB_SPEED);
       stepper2->setSpeedInHz(CALIB_SPEED);
       stepper1->runForward();
@@ -607,6 +666,7 @@ void processCalibrationCommand(String command) {
   // 5. manual control of pumps
   else if (command == "PUMP:UP") {
     if (currentState == STATE_CALIBRATING) {
+      setDriversEnabled(true);
       stepper1->setSpeedInHz(CALIB_SPEED);
       stepper2->setSpeedInHz(CALIB_SPEED);
       stepper1->runForward();
@@ -615,6 +675,7 @@ void processCalibrationCommand(String command) {
   }
   else if (command == "PUMP:DOWN") {
     if (currentState == STATE_CALIBRATING) {
+      setDriversEnabled(true);
       stepper1->setSpeedInHz(CALIB_SPEED);
       stepper2->setSpeedInHz(CALIB_SPEED);
       stepper1->runBackward();
@@ -660,6 +721,7 @@ void processCalibrationCommand(String command) {
       if (currentCalibrationRung >= maxTargetRungCoef120) {
         finishCalibration();
       } else {
+        setDriversEnabled(true);
         stepper1->setSpeedInHz(CALIB_SPEED);
         stepper2->setSpeedInHz(CALIB_SPEED);
         stepper1->runForward();
@@ -720,12 +782,26 @@ void saveRelativeRung(int rungIndex, long steps) {
 }
 
 void loadCalibrationFromFlash() {
+  const long DEFAULT_RUNG_STEPS = 5142857;
+  bool initializedFromDefault = false;
+
   for (int i = 1; i <= TOTAL_RUNGS; i++) {
     String key = "rung_" + String(i);
-    long v = preferences.getLong(key.c_str(), 1000);
-    rungRelativeSteps[i - 1] = (v > 0) ? v : 1000;
+    if (!preferences.isKey(key.c_str())) {
+      preferences.putLong(key.c_str(), DEFAULT_RUNG_STEPS);
+      rungRelativeSteps[i - 1] = DEFAULT_RUNG_STEPS;
+      initializedFromDefault = true;
+    } else {
+      long v = preferences.getLong(key.c_str(), DEFAULT_RUNG_STEPS);
+      rungRelativeSteps[i - 1] = (v > 0) ? v : DEFAULT_RUNG_STEPS;
+    }
   }
-  Serial.println("[SYSTEM] Calibration loaded from Flash.");
+
+  if (initializedFromDefault) {
+    Serial.printf("[SYSTEM] Prefs empty -> calibration initialized to %ld steps/rung and saved to Flash.\n", DEFAULT_RUNG_STEPS);
+  } else {
+    Serial.println("[SYSTEM] Calibration loaded from Flash.");
+  }
 }
 
 // -------------------------------------------------------------------------
@@ -1003,7 +1079,36 @@ int getCurrentRungFromPosition() {
 
   return TOTAL_RUNGS;
 }
+float getFractionalRungFromPosition() {
+  if (currentState == STATE_CALIBRATING) {
+    return static_cast<float>(currentCalibrationRung);
+  }
 
+  long currentPos = stepper1->getCurrentPosition();
+  if (currentPos <= 0) {
+    return 0.0f;
+  }
+
+  long previousSteps = 0;
+  long accumulatedSteps = 0;
+
+  for (int i = 0; i < TOTAL_RUNGS; i++) {
+    long stepSpan = rungRelativeSteps[i];
+    accumulatedSteps = previousSteps + stepSpan;
+
+    if (currentPos < accumulatedSteps) {
+      if (stepSpan <= 0) {
+        return static_cast<float>(i);
+      }
+      float fraction = static_cast<float>(currentPos - previousSteps) / static_cast<float>(stepSpan);
+      return static_cast<float>(i) + fraction;
+    }
+
+    previousSteps = accumulatedSteps;
+  }
+
+  return static_cast<float>(TOTAL_RUNGS);
+}
 void setRungPosition(int targetRung) {
   if (targetRung < 0) targetRung = 0;
   if (targetRung > TOTAL_RUNGS) targetRung = TOTAL_RUNGS;
@@ -1037,9 +1142,9 @@ void setRungPosition(int targetRung) {
   }
   Serial.println("==========================================");
 
-  // Si l'horloge est en mode normal, recalculer et relancer immédiatement le ciblage pour l'heure H+1
+  // Si l'horloge est en mode normal, recalculer et relancer immédiatement le ciblage
   if (currentState == STATE_NORMAL) {
-    lastFetchedHour = -1; 
+    lastUpdateMinutesKey = 0xFFFFFFFFUL; 
     updateCurrentTideLevel();
   }
 }
