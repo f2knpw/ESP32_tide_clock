@@ -1,5 +1,6 @@
 #include "web_server.h"
 #include <WiFi.h>
+#include <time.h>
 
 WebServer tideServer(80);
 
@@ -14,7 +15,10 @@ enum SystemState {
 // Références aux variables et fonctions globales du .ino
 extern SystemState currentState;
 extern int currentCalibrationRung;
-extern int getCurrentRungFromPosition();
+extern bool hourlyLevelsValid;
+extern int maxTargetRungCoef120;
+extern float getFractionalRungFromPosition();
+extern float getInterpolatedWaterLevelAtMinutes(float minutes);
 extern void processCalibrationCommand(String command);
 extern void setRungPosition(int rung); // Fonction pour définir manuellement le barreau courant
 
@@ -45,6 +49,7 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     <h1>tide clock</h1>
     <p>IP : <span id="ip-info" class="status">loading...</span></p>
     <p>status : <span id="sys-state" class="status">loading...</span></p>
+    <p>tide level : <span id="tide-level-info" class="status">-</span></p>
     <p>ladder rung : <span id="rung-info" class="status">-</span></p>
   </div>
 
@@ -97,7 +102,15 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
         .then(data => {
           document.getElementById('ip-info').innerText = data.ip;
           document.getElementById('sys-state').innerText = data.state;
-          document.getElementById('rung-info').innerText = data.rung + ' / 24';
+
+          if (data.tideValid) {
+            document.getElementById('tide-level-info').innerText = Number(data.tideLevel).toFixed(2) + ' m';
+          } else {
+            document.getElementById('tide-level-info').innerText = 'N/A';
+          }
+
+          document.getElementById('rung-info').innerText = Number(data.rung).toFixed(2) + ' / ' + Number(data.maxRung);
+          document.getElementById('rung-input').max = Number(data.maxRung);
         })
         .catch(err => console.error('Erreur status :', err));
     }
@@ -134,20 +147,35 @@ void handleCommand() {
 
 void handleStatus() {
   String stateStr = "INCONNU";
-  switch(currentState) {
-    case STATE_IDLE:           stateStr = "IDLE"; break;
-    case STATE_NORMAL:         stateStr = "RUNNING"; break;
-    case STATE_DRAINING_ZERO:  stateStr = "HOMING"; break;
-    case STATE_CALIBRATING:    stateStr = "CALIBRATION ON"; break;
+  switch (currentState) {
+    case STATE_IDLE:          stateStr = "IDLE"; break;
+    case STATE_NORMAL:        stateStr = "RUNNING"; break;
+    case STATE_DRAINING_ZERO: stateStr = "HOMING"; break;
+    case STATE_CALIBRATING:   stateStr = "CALIBRATION ON"; break;
   }
 
-  // Utilisation de la position dynamique du moteur
-  int activeRung = getCurrentRungFromPosition();
+  float activeRung = getFractionalRungFromPosition();
+
+  bool tideValid = false;
+  float tideLevelMeters = 0.0f;
+  struct tm timeInfo;
+  if (hourlyLevelsValid && getLocalTime(&timeInfo, 0)) {
+    float nowMinutes = static_cast<float>(timeInfo.tm_hour * 60 + timeInfo.tm_min) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
+    tideLevelMeters = getInterpolatedWaterLevelAtMinutes(nowMinutes);
+    tideValid = true;
+  }
 
   String json = "{";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"state\":\"" + stateStr + "\",";
-  json += "\"rung\":" + String(activeRung);
+  json += "\"rung\":" + String(activeRung, 2) + ",";
+  json += "\"maxRung\":" + String(maxTargetRungCoef120) + ",";
+  json += "\"tideLevel\":" + String(tideLevelMeters, 2) + ",";
+  if (tideValid) {
+    json += "\"tideValid\":true";
+  } else {
+    json += "\"tideValid\":false";
+  }
   json += "}";
 
   tideServer.send(200, "application/json", json);
