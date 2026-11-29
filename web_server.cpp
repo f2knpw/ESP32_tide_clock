@@ -12,15 +12,29 @@ enum SystemState {
   STATE_CALIBRATING     // En cours de calibration étape par étape
 };
 
+struct TideExtremum {
+  bool valid;
+  bool isHigh;
+  int hour;
+  int minute;
+  float height;
+};
+
+const int MAX_DAILY_EXTREMA = 6;
+
 // Références aux variables et fonctions globales du .ino
 extern SystemState currentState;
 extern int currentCalibrationRung;
 extern bool hourlyLevelsValid;
 extern int maxTargetRungCoef120;
+extern TideExtremum dailyExtrema[MAX_DAILY_EXTREMA];
+extern int dailyExtremaCount;
+extern bool dailyExtremaValid;
 extern float getFractionalRungFromPosition();
 extern float getInterpolatedWaterLevelAtMinutes(float minutes);
 extern void processCalibrationCommand(String command);
-extern void setRungPosition(int rung); // Fonction pour définir manuellement le barreau courant
+extern void setRungPosition(int rung);
+extern void setFractionalRungPosition(float rung);
 
 // Interface Web HTML
 const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
@@ -41,7 +55,8 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     .btn-success { background: #16a34a; } .btn-success:hover { background: #15803d; }
     .btn-warning { background: #d97706; } .btn-warning:hover { background: #b45309; }
     .status { font-weight: bold; padding: 6px 12px; border-radius: 6px; display: inline-block; background: #334155; color: #38bdf8; }
-    .input-rung { padding: 10px; width: 80px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: white; text-align: center; font-size: 1rem; font-weight: bold; margin-right: 8px; }
+    .status-unsynced { background: #7f1d1d; color: #fca5a5; border: 1px solid #ef4444; }
+    .input-rung { padding: 10px; width: 90px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: white; text-align: center; font-size: 1rem; font-weight: bold; margin-right: 8px; }
   </style>
 </head>
 <body>
@@ -49,24 +64,32 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     <h1>tide clock</h1>
     <p>IP : <span id="ip-info" class="status">loading...</span></p>
     <p>status : <span id="sys-state" class="status">loading...</span></p>
+    <p>current ladder rung : <span id="rung-info" class="status">-</span></p>
     <p>tide level : <span id="tide-level-info" class="status">-</span></p>
-    <p>ladder rung : <span id="rung-info" class="status">-</span></p>
+    <p><span id="nearest-tide-1" class="status">-</span></p>
+    <p><span id="nearest-tide-2" class="status">-</span></p>
   </div>
 
   <div class="card">
-    <h2>1. Homing (empty water and click ok when done)</h2>
+    <h2>Set current rung (if RUNNING is red)</h2>
+    <input type="number" id="rung-input" min="0" max="24" step="0.1" value="0.0" class="input-rung">
+    <button class="btn btn-success" onclick="setRung()">Set Position</button>
+  </div>
+
+  <div class="card">
+    <h2>Homing (empty water and click ok when done)</h2>
     <button class="btn btn-warning" onclick="sendCmd('CALIB:START')">empty water</button>
     <button class="btn btn-success" onclick="sendCmd('EMPTY_OK')">Ok empty</button>
   </div>
 
   <div class="card">
-    <h2>2. Select Mode</h2>
+    <h2>Select Mode</h2>
     <button class="btn btn-success" onclick="sendCmd('SYS:START_NORMAL')">Start Normal Mode</button>
     <button class="btn btn-warning" onclick="sendCmd('CALIB:BEGIN_STEPS')">Start Calibration</button>
   </div>
 
   <div class="card">
-    <h2>3. Calibration (fill/stop/empty checking ladder rungs)</h2>
+    <h2>Calibration (fill/stop/empty checking ladder rungs)</h2>
     
     <button class="btn" onclick="sendCmd('PUMP:UP')">Fill ▲</button>
     <button class="btn btn-danger" onclick="sendCmd('PUMP:STOP')">STOP █</button>
@@ -74,12 +97,6 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     <br><br>
     <button class="btn btn-success" onclick="sendCmd('CALIB:NEXT')">Valid & next rung</button>
     <button class="btn btn-danger" onclick="sendCmd('CALIB:END')">Cancel Calibration</button>
-  </div>
-
-  <div class="card">
-    <h2>4. Set current rung (bypass homing)</h2>
-    <input type="number" id="rung-input" min="0" max="24" value="0" class="input-rung">
-    <button class="btn btn-success" onclick="setRung()">Set Position</button>
   </div>
 
   <script>
@@ -90,10 +107,29 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     }
 
     function setRung() {
-      let r = document.getElementById('rung-input').value;
-      if (r !== "") {
-        sendCmd('SET_RUNG:' + r);
+      const rawValue = document.getElementById('rung-input').value;
+      const parsedValue = parseFloat(rawValue);
+      if (!Number.isNaN(parsedValue)) {
+        const roundedStep = (Math.round(parsedValue / 0.1) * 0.1).toFixed(1);
+        sendCmd('SET_RUNG:' + roundedStep);
       }
+    }
+
+    function formatSingleExtremum(item) {
+      if (!item) {
+        return '-';
+      }
+      let label = 'low tide at ';
+      if (item.isHigh) {
+        label = 'high tide at ';
+      }
+      const hStr = String(item.hour).padStart(2, '0');
+      const mStr = String(item.minute).padStart(2, '0');
+      const valStr = Number(item.height).toFixed(2) + ' m';
+      if (item.hour >= 0 && item.minute >= 0) {
+        return label + ' ' + hStr + ':' + mStr + ' | height: ' + valStr;
+      }
+      return label + ' | height: '+ valStr ;
     }
 
     function updateStatus() {
@@ -101,7 +137,17 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
         .then(res => res.json())
         .then(data => {
           document.getElementById('ip-info').innerText = data.ip;
-          document.getElementById('sys-state').innerText = data.state;
+
+          const stateEl = document.getElementById('sys-state');
+          stateEl.innerText = data.state;
+          if (data.state === 'RUNNING' && !data.isSynced) {
+            stateEl.className = 'status status-unsynced';
+          } else {
+            stateEl.className = 'status';
+          }
+
+          document.getElementById('rung-info').innerText = Number(data.rung).toFixed(2) + ' / ' + Number(data.maxRung);
+          document.getElementById('rung-input').max = Number(data.maxRung);
 
           if (data.tideValid) {
             document.getElementById('tide-level-info').innerText = Number(data.tideLevel).toFixed(2) + ' m';
@@ -109,8 +155,18 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
             document.getElementById('tide-level-info').innerText = 'N/A';
           }
 
-          document.getElementById('rung-info').innerText = Number(data.rung).toFixed(2) + ' / ' + Number(data.maxRung);
-          document.getElementById('rung-input').max = Number(data.maxRung);
+          const nearestList = data.nearestTides;
+          if (Array.isArray(nearestList) && nearestList.length > 0) {
+            document.getElementById('nearest-tide-1').innerText = formatSingleExtremum(nearestList[0]);
+            if (nearestList.length > 1) {
+              document.getElementById('nearest-tide-2').innerText = formatSingleExtremum(nearestList[1]);
+            } else {
+              document.getElementById('nearest-tide-2').innerText = '-';
+            }
+          } else {
+            document.getElementById('nearest-tide-1').innerText = '-';
+            document.getElementById('nearest-tide-2').innerText = '-';
+          }
         })
         .catch(err => console.error('Erreur status :', err));
     }
@@ -133,8 +189,8 @@ void handleCommand() {
     Serial.println(command);
 
     if (command.startsWith("SET_RUNG:")) {
-      int targetRung = command.substring(9).toInt();
-      setRungPosition(targetRung);
+      float targetRung = command.substring(9).toFloat();
+      setFractionalRungPosition(targetRung);
     } else {
       processCalibrationCommand(command);
     }
@@ -158,24 +214,87 @@ void handleStatus() {
 
   bool tideValid = false;
   float tideLevelMeters = 0.0f;
+  int nowMinutesInt = -1;
   struct tm timeInfo;
-  if (hourlyLevelsValid && getLocalTime(&timeInfo, 0)) {
-    float nowMinutes = static_cast<float>(timeInfo.tm_hour * 60 + timeInfo.tm_min) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
-    tideLevelMeters = getInterpolatedWaterLevelAtMinutes(nowMinutes);
-    tideValid = true;
+  if (getLocalTime(&timeInfo, 0)) {
+    nowMinutesInt = timeInfo.tm_hour * 60 + timeInfo.tm_min;
+    if (hourlyLevelsValid) {
+      float nowMinutesFloat = static_cast<float>(nowMinutesInt) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
+      tideLevelMeters = getInterpolatedWaterLevelAtMinutes(nowMinutesFloat);
+      tideValid = true;
+    }
   }
+
+  String syncedJson = "false";
+  if (isSynced) {
+    syncedJson = "true";
+  }
+
+  String tideValidJson = "false";
+  if (tideValid) {
+    tideValidJson = "true";
+  }
+
+  int prevIdx = -1;
+  int prevMinutes = -1;
+  int nextIdx = -1;
+  int nextMinutes = 1000000;
+
+  if (dailyExtremaValid && nowMinutesInt >= 0) {
+    for (int i = 0; i < dailyExtremaCount; i++) {
+      if (!dailyExtrema[i].valid) continue;
+      if (dailyExtrema[i].hour < 0 || dailyExtrema[i].minute < 0) continue;
+
+      int extremumMinutes = dailyExtrema[i].hour * 60 + dailyExtrema[i].minute;
+
+      if (extremumMinutes <= nowMinutesInt) {
+        if (extremumMinutes > prevMinutes) {
+          prevMinutes = extremumMinutes;
+          prevIdx = i;
+        }
+      } else {
+        if (extremumMinutes < nextMinutes) {
+          nextMinutes = extremumMinutes;
+          nextIdx = i;
+        }
+      }
+    }
+  }
+
+  String nearestJson = "[";
+  int addedCount = 0;
+  int selectedIndices[2];
+  selectedIndices[0] = prevIdx;
+  selectedIndices[1] = nextIdx;
+
+  for (int k = 0; k < 2; k++) {
+    int idx = selectedIndices[k];
+    if (idx >= 0 && idx < dailyExtremaCount) {
+      if (addedCount > 0) {
+        nearestJson += ",";
+      }
+      String isHighStr = "false";
+      if (dailyExtrema[idx].isHigh) {
+        isHighStr = "true";
+      }
+      nearestJson += "{\"isHigh\":" + isHighStr +
+                     ",\"hour\":" + String(dailyExtrema[idx].hour) +
+                     ",\"minute\":" + String(dailyExtrema[idx].minute) +
+                     ",\"height\":" + String(dailyExtrema[idx].height, 2) + "}";
+      addedCount++;
+    }
+  }
+  nearestJson += "]";
 
   String json = "{";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"state\":\"" + stateStr + "\",";
+  json += "\"isSynced\":" + syncedJson + ",";
   json += "\"rung\":" + String(activeRung, 2) + ",";
   json += "\"maxRung\":" + String(maxTargetRungCoef120) + ",";
   json += "\"tideLevel\":" + String(tideLevelMeters, 2) + ",";
-  if (tideValid) {
-    json += "\"tideValid\":true";
-  } else {
-    json += "\"tideValid\":false";
-  }
+  json += "\"tideValid\":" + tideValidJson + ",";
+  json += "\"nearestTides\":" + nearestJson;
   json += "}";
 
   tideServer.send(200, "application/json", json);
