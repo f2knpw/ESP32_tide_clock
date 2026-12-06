@@ -26,15 +26,18 @@ const int MAX_DAILY_EXTREMA = 6;
 extern SystemState currentState;
 extern int currentCalibrationRung;
 extern bool hourlyLevelsValid;
+extern bool isSynced;
 extern int maxTargetRungCoef120;
 extern TideExtremum dailyExtrema[MAX_DAILY_EXTREMA];
 extern int dailyExtremaCount;
 extern bool dailyExtremaValid;
-extern float getFractionalRungFromPosition();
+extern float getCurrentTideTargetRung();
 extern float getInterpolatedWaterLevelAtMinutes(float minutes);
 extern void processCalibrationCommand(String command);
+extern void logCurrentSteppersStatus(const char* actionLabel);
 extern void setRungPosition(int rung);
 extern void setFractionalRungPosition(float rung);
+extern float getFractionalRungFromPosition(bool forEmptying);
 
 // Interface Web HTML
 const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
@@ -65,21 +68,16 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     <p>IP : <span id="ip-info" class="status">loading...</span></p>
     <p>status : <span id="sys-state" class="status">loading...</span></p>
     <p>current ladder rung : <span id="rung-info" class="status">-</span></p>
+    <p>rung target : <span id="rung-target-info" class="status">-</span></p>
     <p>tide level : <span id="tide-level-info" class="status">-</span></p>
     <p><span id="nearest-tide-1" class="status">-</span></p>
     <p><span id="nearest-tide-2" class="status">-</span></p>
   </div>
 
   <div class="card">
-    <h2>Set current rung (if RUNNING is red)</h2>
+    <h2>Set current rung -if RUNNING is red-</h2>
     <input type="number" id="rung-input" min="0" max="24" step="0.1" value="0.0" class="input-rung">
     <button class="btn btn-success" onclick="setRung()">Set Position</button>
-  </div>
-
-  <div class="card">
-    <h2>Homing (empty water and click ok when done)</h2>
-    <button class="btn btn-warning" onclick="sendCmd('CALIB:START')">empty water</button>
-    <button class="btn btn-success" onclick="sendCmd('EMPTY_OK')">Ok empty</button>
   </div>
 
   <div class="card">
@@ -90,17 +88,17 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
 
   <div class="card">
     <h2>Calibration (fill/stop/empty checking ladder rungs)</h2>
-    
     <button class="btn" onclick="sendCmd('PUMP:UP')">Fill ▲</button>
     <button class="btn btn-danger" onclick="sendCmd('PUMP:STOP')">STOP █</button>
     <button class="btn" onclick="sendCmd('PUMP:DOWN')">Empty ▼</button>
     <br><br>
     <button class="btn btn-success" onclick="sendCmd('CALIB:NEXT')">Valid & next rung</button>
-    <button class="btn btn-danger" onclick="sendCmd('CALIB:END')">Cancel Calibration</button>
+    <button class="btn btn-danger" onclick="sendCmd('CALIB:END')">End Calibration</button>
   </div>
 
   <script>
     function sendCmd(cmd) {
+      console.log('[CMD]', cmd);
       fetch('/api/command?cmd=' + encodeURIComponent(cmd))
         .then(res => res.text())
         .catch(err => console.error('Erreur :', err));
@@ -129,7 +127,7 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
       if (item.hour >= 0 && item.minute >= 0) {
         return label + ' ' + hStr + ':' + mStr + ' | height: ' + valStr;
       }
-      return label + ' | height: '+ valStr ;
+      return label + ' | height: ' + valStr;
     }
 
     function updateStatus() {
@@ -148,6 +146,12 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
 
           document.getElementById('rung-info').innerText = Number(data.rung).toFixed(2) + ' / ' + Number(data.maxRung);
           document.getElementById('rung-input').max = Number(data.maxRung);
+
+          if (data.targetRungValid) {
+            document.getElementById('rung-target-info').innerText = Number(data.targetRung).toFixed(2) + ' / ' + Number(data.maxRung);
+          } else {
+            document.getElementById('rung-target-info').innerText = 'N/A';
+          }
 
           if (data.tideValid) {
             document.getElementById('tide-level-info').innerText = Number(data.tideLevel).toFixed(2) + ' m';
@@ -210,7 +214,12 @@ void handleStatus() {
     case STATE_CALIBRATING:   stateStr = "CALIBRATION ON"; break;
   }
 
-  float activeRung = getFractionalRungFromPosition();
+  float activeRung = getFractionalRungFromPosition(false);
+  float scheduleTargetRung = getCurrentTideTargetRung();
+  bool targetRungValid = false;
+  if (scheduleTargetRung >= 0.0f) {
+    targetRungValid = true;
+  }
 
   bool tideValid = false;
   float tideLevelMeters = 0.0f;
@@ -230,6 +239,11 @@ void handleStatus() {
     syncedJson = "true";
   }
 
+  String targetRungValidJson = "false";
+  if (targetRungValid) {
+    targetRungValidJson = "true";
+  }
+
   String tideValidJson = "false";
   if (tideValid) {
     tideValidJson = "true";
@@ -241,7 +255,7 @@ void handleStatus() {
   int nextMinutes = 1000000;
 
   if (dailyExtremaValid && nowMinutesInt >= 0) {
-    for (int i = 0; i < dailyExtremaCount; i++) {
+    for (int i = 0; i < dailyExtremaCount; i = i + 1) {
       if (!dailyExtrema[i].valid) continue;
       if (dailyExtrema[i].hour < 0 || dailyExtrema[i].minute < 0) continue;
 
@@ -267,7 +281,7 @@ void handleStatus() {
   selectedIndices[0] = prevIdx;
   selectedIndices[1] = nextIdx;
 
-  for (int k = 0; k < 2; k++) {
+  for (int k = 0; k < 2; k = k + 1) {
     int idx = selectedIndices[k];
     if (idx >= 0 && idx < dailyExtremaCount) {
       if (addedCount > 0) {
@@ -281,7 +295,7 @@ void handleStatus() {
                      ",\"hour\":" + String(dailyExtrema[idx].hour) +
                      ",\"minute\":" + String(dailyExtrema[idx].minute) +
                      ",\"height\":" + String(dailyExtrema[idx].height, 2) + "}";
-      addedCount++;
+      addedCount = addedCount + 1;
     }
   }
   nearestJson += "]";
@@ -291,6 +305,8 @@ void handleStatus() {
   json += "\"state\":\"" + stateStr + "\",";
   json += "\"isSynced\":" + syncedJson + ",";
   json += "\"rung\":" + String(activeRung, 2) + ",";
+  json += "\"targetRung\":" + String(scheduleTargetRung, 2) + ",";
+  json += "\"targetRungValid\":" + targetRungValidJson + ",";
   json += "\"maxRung\":" + String(maxTargetRungCoef120) + ",";
   json += "\"tideLevel\":" + String(tideLevelMeters, 2) + ",";
   json += "\"tideValid\":" + tideValidJson + ",";
