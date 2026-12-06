@@ -22,6 +22,30 @@ Ticker ticker;
 // library for stepper motor : board Espressif Lolin32 lite v3.3.12
 #include "FastAccelStepper.h" //https://github.com/gin66/FastAccelStepper/tree/master
 
+// Décommenter pour inverser le sens de rotation des moteurs pas à pas
+#define STEPPER_REVERSE
+
+// Facteur de compensation des pas en vidage par rapport au remplissage
+const float DRAIN_STEP_FACTOR = 0.3137f;
+
+// true = tide is always at coeff 120 (low tide -> rung 0, high tide -> maxTargetRungCoef120)
+// false = tide is proportionnal to current tide coefficient
+bool HIGH_COEFF = true;
+
+// Slight over-travel to achieve natural depressurization of the pumps at each extreme (low tide / high tide and coeff120)
+const long OVER_HOMING_STEPS = 500000;
+
+enum AutoHomeKind {
+  AUTO_HOME_NONE,
+  AUTO_HOME_LOW_TIDE,
+  AUTO_HOME_HIGH_TIDE
+};
+
+AutoHomeKind activeAutoHome = AUTO_HOME_NONE;
+int activeAutoHomeExtremumIndex = -1;
+int lastAutoHomeExtremumIndex = -1;
+int lastAutoHomeDay = -1;
+
 // -------------------------------------------------------------------------
 // RAM RTC
 // RTC_NOINIT_ATTR : survives software reset, watchdog, esp_restart() and deep sleep.
@@ -44,7 +68,7 @@ const unsigned long WIFI_CHECK_INTERVAL_MS = 30000UL;
 unsigned long lastWifiCheck = 0;
 
 // --- API Maree ---
-const char* apiKey = "0ae3_YOUR_API_KEY_49aaf"; //https://api-maree.fr/ --> for French Atlantic tides
+const char* apiKey = "0ae_YOUT_API_KEY_9aaf"; //https://api-maree.fr/ --> for French Atlantic tides
 const char* siteId = "boucau-bayonne-biarritz";
 //attibution : Données de marée fournies par api-maree.fr sous licence CC BY, calculées à partir de composantes harmoniques Ifremer / PREVIMER, elles-mêmes sous licence CC BY.
 const unsigned long API_RETRY_INTERVAL_MS = 10UL * 60UL * 1000UL; // retry every 10 min on failure
@@ -72,11 +96,11 @@ FastAccelStepper *stepper2 = NULL;
 
 // --- Speeds & Tide Update Timing ---
 const uint32_t ABSOLUTE_MAX_SPEED     = 10000;
-const uint32_t DRAIN_SPEED            = 10000; //almost 3h to fully drain the rock
-const uint32_t CALIB_SPEED            = 10000; // 1 rung needs 3300 steps/s speed
+const uint32_t DRAIN_SPEED            = 8000; //almost 3h to fully drain the rock
+const uint32_t CALIB_SPEED            = 8000; // 1 rung needs 3300 steps/s speed
 const uint32_t MOTOR_ACCEL            = 3000;
 const unsigned long TIDE_UPDATE_MINUTES = 10UL; // update interval (minutes)
-const float UPDATE_PERCENT            = 50.0f; // % of this interval to fill (needed to compute speed)
+const float UPDATE_PERCENT            = 66.0f; // % of this interval to fill (needed to compute speed)
 
 // --- state machine and Calibration ---
 enum SystemState {
@@ -93,11 +117,13 @@ bool pendingTheoreticalInit = false;   // true if API/NTP was not ready during s
 
 // --- physical ladder on the 3d model ---
 const int TOTAL_RUNGS = 24;
-const int MEAN_LEVEL_RUNG_INDEX = 7;                     // mid tide fixed to rung 7
+const float MEAN_LEVEL_RUNG_INDEX = 6.5;                     // mid tide fixed to rung 7
 int maxTargetRungCoef120 = 2 * MEAN_LEVEL_RUNG_INDEX;     // high tide coef 120 = rung 14 (exact by construction)
-float meanWaterLevelHeight = 0.0;                         // today's mid tide level (m)
-float stepHeightPerRung     = 0.0;                        // height per rung (m)
+float meanWaterLevelHeight = 0.0f;                        // today's mid tide level (m)
+float stepHeightPerRung     = 0.0f;                       // height per rung (m)
 bool  scaleValid            = false;
+float dailyLowTideHeight    = 0.0f;
+float dailyHighTideHeight   = 0.0f;
 
 long rungRelativeSteps[TOTAL_RUNGS]; // recorded motor steps for each rung
 int currentCalibrationRung = 0;
@@ -134,6 +160,15 @@ int dailyExtremaCount = 0;
 bool dailyExtremaValid = false;
 
 // --- functions Declarations ---
+long applyDirectionSign(long steps);
+long getLogicalMotorPosition();
+void setLogicalMotorPosition(long logicalSteps);
+void moveLogicalMotorTo(long logicalSteps);
+void runLogicalMotorsForward();
+void runLogicalMotorsBackward();
+long getEffectiveRungSteps(int rungIdx, bool forEmptying);
+void logCurrentSteppersStatus(const char* actionLabel);
+float getCurrentTideTargetRung();
 void setDriversEnabled(bool enabled);
 void setDualPumpsSpeed(uint32_t speed);
 void stopDualPumps();
@@ -155,26 +190,134 @@ bool httpGetJson(const String& url, JsonDocument& doc);
 void printLocalTime();
 bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coefficient);
 float convertHeightToRungIndex(float height);
-long convertFractionalRungToAbsoluteSteps(float fractionalRung);
-long convertRungToAbsoluteSteps(int targetRung);
+long convertFractionalRungToAbsoluteSteps(float fractionalRung, bool forEmptying);
+long convertRungToAbsoluteSteps(int targetRung, bool forEmptying);
 float getInterpolatedWaterLevelAtMinutes(float totalMinutes);
 void updateCurrentTideLevel();
 void handleTideSchedule();
 void handleWifi();
 void handleLedBlink();
-int getCurrentRungFromPosition();
-float getFractionalRungFromPosition();
+int getCurrentRungFromPosition(bool forEmptying);
+float getFractionalRungFromPosition(bool forEmptying);
 void setRungPosition(int targetRung);
 void setFractionalRungPosition(float targetRung);
 
-void tick()
-{
+long applyDirectionSign(long steps) {
+#ifdef STEPPER_REVERSE
+  return -steps;
+#else
+  return steps;
+#endif
+}
+
+long getLogicalMotorPosition() {
+  if (!stepper1) {
+    return 0;
+  }
+  return applyDirectionSign(stepper1->getCurrentPosition());
+}
+
+void setLogicalMotorPosition(long logicalSteps) {
+  long rawSteps = applyDirectionSign(logicalSteps);
+  if (stepper1) {
+    stepper1->setCurrentPosition(rawSteps);
+  }
+  if (stepper2) {
+    stepper2->setCurrentPosition(rawSteps);
+  }
+}
+
+void moveLogicalMotorTo(long logicalSteps) {
+  long rawSteps = applyDirectionSign(logicalSteps);
+  if (stepper1) {
+    stepper1->moveTo(rawSteps);
+  }
+  if (stepper2) {
+    stepper2->moveTo(rawSteps);
+  }
+}
+
+void runLogicalMotorsForward() {
+#ifdef STEPPER_REVERSE
+  if (stepper1) {
+    stepper1->runBackward();
+  }
+  if (stepper2) {
+    stepper2->runBackward();
+  }
+#else
+  if (stepper1) {
+    stepper1->runForward();
+  }
+  if (stepper2) {
+    stepper2->runForward();
+  }
+#endif
+}
+
+void runLogicalMotorsBackward() {
+#ifdef STEPPER_REVERSE
+  if (stepper1) {
+    stepper1->runForward();
+  }
+  if (stepper2) {
+    stepper2->runForward();
+  }
+#else
+  if (stepper1) {
+    stepper1->runBackward();
+  }
+  if (stepper2) {
+    stepper2->runBackward();
+  }
+#endif
+}
+
+long getEffectiveRungSteps(int rungIdx, bool forEmptying) {
+  if (rungIdx < 0) {
+    return 0;
+  }
+  if (rungIdx >= TOTAL_RUNGS) {
+    return 0;
+  }
+  long baseSteps = rungRelativeSteps[rungIdx];
+  if (forEmptying) {
+    long scaledSteps = lroundf(static_cast<float>(baseSteps) * DRAIN_STEP_FACTOR);
+    if (scaledSteps < 1) {
+      scaledSteps = 1;
+    }
+    return scaledSteps;
+  }
+  return baseSteps;
+}
+
+void logCurrentSteppersStatus(const char* actionLabel) {
+  long pos1Logical = 0;
+  long pos2Logical = 0;
+  long pos1Raw = 0;
+  long pos2Raw = 0;
+
+  if (stepper1) {
+    pos1Raw = stepper1->getCurrentPosition();
+    pos1Logical = applyDirectionSign(pos1Raw);
+  }
+  if (stepper2) {
+    pos2Raw = stepper2->getCurrentPosition();
+    pos2Logical = applyDirectionSign(pos2Raw);
+  }
+
+  float currentRung = getFractionalRungFromPosition(false);
+  Serial.printf("[PUMP %s] Rung : %.2f | Stepper1 : %ld steps (raw %ld) | Stepper2 : %ld steps (raw %ld)\n",
+                actionLabel, currentRung, pos1Logical, pos1Raw, pos2Logical, pos2Raw);
+}
+
+void tick() {
   int state = digitalRead(LED_PIN);
   digitalWrite(LED_PIN, !state);
 }
 
 //gets called when WiFiManager enters configuration mode
-void configModeCallback (WiFiManager *myWiFiManager) {
+void configModeCallback(WiFiManager *myWiFiManager) {
   Serial.println("Entered config mode");
   Serial.println(WiFi.softAPIP());
   Serial.println(myWiFiManager->getConfigPortalSSID());
@@ -278,20 +421,10 @@ void setup() {
   if (!applyTheoreticalPositionFromNow()) {
     if (restored) {
       isHomed = true;
-      if (stepper1) {
-        stepper1->setCurrentPosition(rtcStepper1Pos);
-      }
-      if (stepper2) {
-        stepper2->setCurrentPosition(rtcStepper2Pos);
-      }
+      setLogicalMotorPosition(rtcStepper1Pos);
     } else {
       isHomed = true;
-      if (stepper1) {
-        stepper1->setCurrentPosition(0);
-      }
-      if (stepper2) {
-        stepper2->setCurrentPosition(0);
-      }
+      setLogicalMotorPosition(0);
     }
     pendingTheoreticalInit = true;
     Serial.println("[BOOT] Started in RUNNING (isSynced = false), waiting for NTP/API for theoretical position.");
@@ -316,7 +449,7 @@ void loop() {
 
   // Vérification de la fin du vidage d'urgence (géré de manière non bloquante en arrière-plan)
   if (currentState == STATE_DRAINING_ZERO) {
-    if (labs(stepper1->getCurrentPosition() - drainStartPos) >= drainTargetSteps) {
+    if (labs(getLogicalMotorPosition() - drainStartPos) >= drainTargetSteps) {
       confirmPhysicalZero();
       currentState = STATE_NORMAL;
       lastUpdateMinutesKey = 0xFFFFFFFFUL; // force a tide update
@@ -337,6 +470,29 @@ void loop() {
   bool motorsMoving = false;
   if ((stepper1 && stepper1->isRunning()) || (stepper2 && stepper2->isRunning())) {
     motorsMoving = true;
+  }
+
+  // Finalisation du recalage automatique à marée haute ou basse une fois le sur-déplacement terminé
+  if (activeAutoHome != AUTO_HOME_NONE && !motorsMoving) {
+    if (activeAutoHome == AUTO_HOME_LOW_TIDE) {
+      setLogicalMotorPosition(0);
+      isHomed = true;
+      isSynced = true;
+      lastAutoHomeExtremumIndex = activeAutoHomeExtremumIndex;
+      savePositionsToRTC();
+      Serial.printf("[AUTO_HOME] Recalé à 0 pas (rung 0 - basse mer #%d).\n", activeAutoHomeExtremumIndex);
+    } else if (activeAutoHome == AUTO_HOME_HIGH_TIDE) {
+      long highRungSteps = convertRungToAbsoluteSteps(maxTargetRungCoef120, false);
+      setLogicalMotorPosition(highRungSteps);
+      isHomed = true;
+      isSynced = true;
+      lastAutoHomeExtremumIndex = activeAutoHomeExtremumIndex;
+      savePositionsToRTC();
+      Serial.printf("[AUTO_HOME] Recalé à %ld pas (rung %d - pleine mer #%d).\n",
+                    highRungSteps, maxTargetRungCoef120, activeAutoHomeExtremumIndex);
+    }
+    activeAutoHome = AUTO_HOME_NONE;
+    activeAutoHomeExtremumIndex = -1;
   }
 
   if (currentState == STATE_IDLE) {
@@ -362,7 +518,9 @@ void handleLedBlink() {
 }
 
 void handleWifi() {
-  if (millis() - lastWifiCheck < WIFI_CHECK_INTERVAL_MS) return;
+  if (millis() - lastWifiCheck < WIFI_CHECK_INTERVAL_MS) {
+    return;
+  }
   lastWifiCheck = millis();
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -373,7 +531,9 @@ void handleWifi() {
 
 void handleTideSchedule() {
   struct tm timeInfo;
-  if (!getLocalTime(&timeInfo, 0)) return;   // non blocking
+  if (!getLocalTime(&timeInfo, 0)) {
+    return;   // non blocking
+  }
   isTimeAvailable = true;
 
   // New day (or data never fetched): refresh, with retry interval on failure
@@ -389,8 +549,8 @@ void handleTideSchedule() {
     }
   }
 
-  unsigned long minutesSinceMidnight = (unsigned long)timeInfo.tm_hour * 60UL + (unsigned long)timeInfo.tm_min;
-  unsigned long currentSlotKey = ((unsigned long)timeInfo.tm_yday * 1440UL + minutesSinceMidnight) / TIDE_UPDATE_MINUTES;
+  unsigned long minutesSinceMidnight = static_cast<unsigned long>(timeInfo.tm_hour) * 60UL + static_cast<unsigned long>(timeInfo.tm_min);
+  unsigned long currentSlotKey = ((static_cast<unsigned long>(timeInfo.tm_yday) * 1440UL) + minutesSinceMidnight) / TIDE_UPDATE_MINUTES;
 
   if (currentState == STATE_NORMAL && currentSlotKey != lastUpdateMinutesKey) {
     lastUpdateMinutesKey = currentSlotKey;
@@ -402,16 +562,18 @@ void handleTideSchedule() {
 // RAM RTC & Periodic Logging
 // -------------------------------------------------------------------------
 void savePositionsToRTC() {
-  if (!isHomed) return;
+  if (!isHomed) {
+    return;
+  }
 
-  long p1 = stepper1->getCurrentPosition();
-  long p2 = stepper2->getCurrentPosition();
+  long p1 = getLogicalMotorPosition();
+  long p2 = getLogicalMotorPosition();
 
   // During calibration the motor position is relative to the last validated rung
   if (currentState == STATE_CALIBRATING) {
-    long base = convertRungToAbsoluteSteps(currentCalibrationRung);
-    p1 += base;
-    p2 += base;
+    long base = convertRungToAbsoluteSteps(currentCalibrationRung, false);
+    p1 = p1 + base;
+    p2 = p2 + base;
   }
 
   rtcStepper1Pos = p1;
@@ -425,7 +587,7 @@ void savePositionsToRTC() {
 
   // Log toutes les 60 secondes de la position absolue des steppers
   if ((millis() - logStepperPosition) > 60000) {
-    float currentRung = getFractionalRungFromPosition();
+    float currentRung = getFractionalRungFromPosition(false);
     char timeBuffer[6] = "--:--";
     struct tm timeinfo;
     if (getLocalTime(&timeinfo)) {
@@ -433,12 +595,11 @@ void savePositionsToRTC() {
     }
 
     Serial.printf(
-      "[LOG] [%s] Steppers (Abs) : %ld steps  | Rung : %.2f | Enable : %d | Synced : %d\n",
+      "[LOG] [%s] Steppers (Abs) : %ld steps  | Rung : %.2f | Enable : %d \n",
       timeBuffer,
       p1,
       currentRung,
-      !digitalRead(ENABLE_PIN),
-      isSynced
+      !digitalRead(ENABLE_PIN)
     );
 
     logStepperPosition = millis();
@@ -447,8 +608,7 @@ void savePositionsToRTC() {
 
 bool restorePositionsFromRTC() {
   if (rtcMagicNumber == RTC_MAGIC_KEY) {
-    stepper1->setCurrentPosition(rtcStepper1Pos);
-    stepper2->setCurrentPosition(rtcStepper2Pos);
+    setLogicalMotorPosition(rtcStepper1Pos);
 
     Serial.println("==========================================");
     Serial.println("[RTC] Positions read after reset :");
@@ -476,14 +636,9 @@ bool applyTheoreticalPositionFromNow() {
   float nowMinutes = static_cast<float>(timeInfo.tm_hour * 60 + timeInfo.tm_min) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
   float currentHeight = getInterpolatedWaterLevelAtMinutes(nowMinutes);
   float fractionalRung = convertHeightToRungIndex(currentHeight);
-  long targetSteps = convertFractionalRungToAbsoluteSteps(fractionalRung);
+  long targetSteps = convertFractionalRungToAbsoluteSteps(fractionalRung, false);
 
-  if (stepper1) {
-    stepper1->setCurrentPosition(targetSteps);
-  }
-  if (stepper2) {
-    stepper2->setCurrentPosition(targetSteps);
-  }
+  setLogicalMotorPosition(targetSteps);
 
   isHomed = true;
   pendingTheoreticalInit = false;
@@ -499,44 +654,66 @@ bool applyTheoreticalPositionFromNow() {
 // -------------------------------------------------------------------------
 // Motors & Conversions
 // -------------------------------------------------------------------------
-long convertRungToAbsoluteSteps(int targetRung) {
-  if (targetRung <= 0) return 0;
-  if (targetRung > TOTAL_RUNGS) targetRung = TOTAL_RUNGS;
+long convertRungToAbsoluteSteps(int targetRung, bool forEmptying) {
+  if (targetRung <= 0) {
+    return 0;
+  }
+  if (targetRung > TOTAL_RUNGS) {
+    targetRung = TOTAL_RUNGS;
+  }
 
   long totalSteps = 0;
-  for (int i = 0; i < targetRung; i++) {
-    totalSteps += rungRelativeSteps[i];
+  for (int i = 0; i < targetRung; i = i + 1) {
+    totalSteps = totalSteps + getEffectiveRungSteps(i, forEmptying);
   }
   return totalSteps;
 }
 
-long convertFractionalRungToAbsoluteSteps(float fractionalRung) {
-  if (isnan(fractionalRung) || fractionalRung <= 0.0f) return 0;
-  if (fractionalRung >= (float)TOTAL_RUNGS) return convertRungToAbsoluteSteps(TOTAL_RUNGS);
+long convertFractionalRungToAbsoluteSteps(float fractionalRung, bool forEmptying) {
+  if (isnan(fractionalRung) || fractionalRung <= 0.0f) {
+    return 0;
+  }
+  if (fractionalRung >= static_cast<float>(TOTAL_RUNGS)) {
+    return convertRungToAbsoluteSteps(TOTAL_RUNGS, forEmptying);
+  }
 
-  int baseRung = (int)floorf(fractionalRung);
-  if (baseRung < 0) baseRung = 0;
-  if (baseRung > TOTAL_RUNGS - 1) baseRung = TOTAL_RUNGS - 1;
-  float fraction = fractionalRung - (float)baseRung;
+  int baseRung = static_cast<int>(floorf(fractionalRung));
+  if (baseRung < 0) {
+    baseRung = 0;
+  }
+  if (baseRung > TOTAL_RUNGS - 1) {
+    baseRung = TOTAL_RUNGS - 1;
+  }
+  float fraction = fractionalRung - static_cast<float>(baseRung);
 
-  long baseSteps = convertRungToAbsoluteSteps(baseRung);
-  long currentRungSteps = rungRelativeSteps[baseRung];
+  long baseSteps = convertRungToAbsoluteSteps(baseRung, forEmptying);
+  long currentRungSteps = getEffectiveRungSteps(baseRung, forEmptying);
 
-  return baseSteps + lroundf(fraction * (float)currentRungSteps);
+  return baseSteps + lroundf(fraction * static_cast<float>(currentRungSteps));
 }
 
 float getInterpolatedWaterLevelAtMinutes(float totalMinutes) {
-  if (!hourlyLevelsValid) return meanWaterLevelHeight;
+  if (!hourlyLevelsValid) {
+    return meanWaterLevelHeight;
+  }
 
-  if (totalMinutes <= 0.0f) return hourlyWaterLevels[0];
-  if (totalMinutes >= 1440.0f) return hourlyWaterLevels[LEVEL_SLOTS - 1];
+  if (totalMinutes <= 0.0f) {
+    return hourlyWaterLevels[0];
+  }
+  if (totalMinutes >= 1440.0f) {
+    return hourlyWaterLevels[LEVEL_SLOTS - 1];
+  }
 
   float hourFloat = totalMinutes / 60.0f;
-  int idx0 = (int)floorf(hourFloat);
-  if (idx0 < 0) idx0 = 0;
-  if (idx0 >= LEVEL_SLOTS - 1) idx0 = LEVEL_SLOTS - 2;
+  int idx0 = static_cast<int>(floorf(hourFloat));
+  if (idx0 < 0) {
+    idx0 = 0;
+  }
+  if (idx0 >= LEVEL_SLOTS - 1) {
+    idx0 = LEVEL_SLOTS - 2;
+  }
 
-  float frac = hourFloat - (float)idx0;
+  float frac = hourFloat - static_cast<float>(idx0);
   return hourlyWaterLevels[idx0] + (hourlyWaterLevels[idx0 + 1] - hourlyWaterLevels[idx0]) * frac;
 }
 
@@ -547,10 +724,12 @@ void updateCurrentTideLevel() {
   }
 
   struct tm timeInfo;
-  if (!getLocalTime(&timeInfo, 0)) return;
+  if (!getLocalTime(&timeInfo, 0)) {
+    return;
+  }
 
-  float nowMinutes = (float)(timeInfo.tm_hour * 60 + timeInfo.tm_min) + ((float)timeInfo.tm_sec / 60.0f);
-  float targetMinutes = nowMinutes + (float)TIDE_UPDATE_MINUTES;
+  float nowMinutes = static_cast<float>(timeInfo.tm_hour * 60 + timeInfo.tm_min) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
+  float targetMinutes = nowMinutes + static_cast<float>(TIDE_UPDATE_MINUTES);
 
   float currentHeight = getInterpolatedWaterLevelAtMinutes(nowMinutes);
   float nextHeight = getInterpolatedWaterLevelAtMinutes(targetMinutes);
@@ -568,49 +747,126 @@ void updateCurrentTideLevel() {
   }
 
   float nextFractionalRung = convertHeightToRungIndex(nextHeight);
-  long targetSteps = convertFractionalRungToAbsoluteSteps(nextFractionalRung);
+  long targetStepsUpScale = convertFractionalRungToAbsoluteSteps(nextFractionalRung, false);
+  long currentPosition = getLogicalMotorPosition();
 
-  long currentPosition = stepper1->getCurrentPosition();
-  long deltaSteps = targetSteps - currentPosition;
+  long rawDeltaSteps = targetStepsUpScale - currentPosition;
+  long effectiveDeltaSteps = rawDeltaSteps;
+  if (rawDeltaSteps < 0) {
+    effectiveDeltaSteps = lroundf(static_cast<float>(rawDeltaSteps) * DRAIN_STEP_FACTOR);
+  }
+  long commandedTargetSteps = currentPosition + effectiveDeltaSteps;
 
-  float moveDurationSeconds = ((float)TIDE_UPDATE_MINUTES * 60.0f) * (UPDATE_PERCENT / 100.0f);
-  if (moveDurationSeconds < 1.0f) moveDurationSeconds = 1.0f;
+  // Auto-homing sur chaque pleine mer / basse mer du jour en mode HIGH_COEFF
+  // Déclenche dès que la fenêtre du créneau cible approche ou dépasse l'horaire de l'extrême (sans exiger d'atteindre maxTargetRungCoef120)
+  if (HIGH_COEFF && activeAutoHome == AUTO_HOME_NONE && dailyExtremaValid) {
+    if (timeInfo.tm_mday != lastAutoHomeDay) {
+      lastAutoHomeDay = timeInfo.tm_mday;
+      lastAutoHomeExtremumIndex = -1;
+    }
 
-  float moveSpeed = fabsf((float)deltaSteps / moveDurationSeconds);
-  if (moveSpeed < 100.0f) moveSpeed = 100.0f;
-  if (moveSpeed > ABSOLUTE_MAX_SPEED) moveSpeed = ABSOLUTE_MAX_SPEED;
+    int targetTotalMinutes = static_cast<int>(lroundf(targetMinutes));
+    int matchedIndex = -1;
+    int windowMinutes = static_cast<int>(TIDE_UPDATE_MINUTES);
+
+    for (int i = 0; i < dailyExtremaCount; i = i + 1) {
+      if (!dailyExtrema[i].valid || dailyExtrema[i].hour < 0 || dailyExtrema[i].minute < 0) {
+        continue;
+      }
+      int extremumMinutes = dailyExtrema[i].hour * 60 + dailyExtrema[i].minute;
+      int deltaMinutes = targetTotalMinutes - extremumMinutes;
+
+      if (deltaMinutes >= -windowMinutes && deltaMinutes <= windowMinutes) {
+        matchedIndex = i;
+        break;
+      }
+    }
+
+    if (matchedIndex >= 0 && matchedIndex != lastAutoHomeExtremumIndex) {
+      activeAutoHomeExtremumIndex = matchedIndex;
+      if (dailyExtrema[matchedIndex].isHigh) {
+        activeAutoHome = AUTO_HOME_HIGH_TIDE;
+        commandedTargetSteps = commandedTargetSteps + OVER_HOMING_STEPS;
+        Serial.printf("[AUTO_HOME] high tide #%d (%02d:%02d) -> over filling %ld steps to rung %d.\n",
+                      matchedIndex, dailyExtrema[matchedIndex].hour, dailyExtrema[matchedIndex].minute,
+                      OVER_HOMING_STEPS, maxTargetRungCoef120);
+      } else {
+        activeAutoHome = AUTO_HOME_LOW_TIDE;
+        long overDrainSteps = lroundf(static_cast<float>(OVER_HOMING_STEPS) * DRAIN_STEP_FACTOR);
+        commandedTargetSteps = commandedTargetSteps - overDrainSteps;
+        Serial.printf("[AUTO_HOME] low tide #%d (%02d:%02d) -> over draining %ld steps to rung 0.\n",
+                      matchedIndex, dailyExtrema[matchedIndex].hour, dailyExtrema[matchedIndex].minute,
+                      overDrainSteps);
+      }
+    }
+  }
+
+  long totalMoveDeltaSteps = commandedTargetSteps - currentPosition;
+
+  float moveDurationSeconds = (static_cast<float>(TIDE_UPDATE_MINUTES) * 60.0f) * (UPDATE_PERCENT / 100.0f);
+  if (moveDurationSeconds < 1.0f) {
+    moveDurationSeconds = 1.0f;
+  }
+
+  float moveSpeed = fabsf(static_cast<float>(totalMoveDeltaSteps) / moveDurationSeconds);
+  if (moveSpeed < 100.0f) {
+    moveSpeed = 100.0f;
+  }
+  if (moveSpeed > ABSOLUTE_MAX_SPEED) {
+    moveSpeed = ABSOLUTE_MAX_SPEED;
+  }
 
   char targetTimeBuffer[6] = "--:--";
   struct tm timeinfo;
   if (getLocalTime(&timeinfo)) {
-    timeinfo.tm_min += static_cast<int>(TIDE_UPDATE_MINUTES);
+    timeinfo.tm_min = timeinfo.tm_min + static_cast<int>(TIDE_UPDATE_MINUTES);
     mktime(&timeinfo);
     strftime(targetTimeBuffer, sizeof(targetTimeBuffer), "%H:%M", &timeinfo);
   }
 
-  Serial.printf("\n[NORMAL MODE] +%lu min (%.1f s) | Target : %s | %.3f m (Rung %.2f)\n",
-                TIDE_UPDATE_MINUTES, moveDurationSeconds, targetTimeBuffer, nextHeight, nextFractionalRung);
-  Serial.printf("Position : %ld steps | Target : %ld steps | Speed : %.4f steps/sec\n",
-                currentPosition, targetSteps, moveSpeed);
+  const char* modeLabel = "STD";
+  if (HIGH_COEFF) {
+    modeLabel = "HIGH_COEFF";
+  }
+
+  Serial.printf("\n[NORMAL MODE - %s] +%lu min (%.1f s) | Target : %s | %.3f m (Rung %.2f)\n",
+                modeLabel, TIDE_UPDATE_MINUTES, moveDurationSeconds, targetTimeBuffer, nextHeight, nextFractionalRung);
+  Serial.printf("Position : %ld steps | Target (ref) : %ld steps | Command : %ld steps | Speed : %.4f steps/sec\n",
+                currentPosition, targetStepsUpScale, commandedTargetSteps, moveSpeed);
 
   setDriversEnabled(true);
-  stepper1->setSpeedInHz((uint32_t)moveSpeed);
-  stepper2->setSpeedInHz((uint32_t)moveSpeed);
-  stepper1->moveTo(targetSteps);
-  stepper2->moveTo(targetSteps);
+  if (stepper1) {
+    stepper1->setSpeedInHz(static_cast<uint32_t>(moveSpeed));
+  }
+  if (stepper2) {
+    stepper2->setSpeedInHz(static_cast<uint32_t>(moveSpeed));
+  }
+  moveLogicalMotorTo(commandedTargetSteps);
 }
 
 void setDualPumpsSpeed(uint32_t speed) {
-  if (speed > ABSOLUTE_MAX_SPEED) speed = ABSOLUTE_MAX_SPEED;
-  if (speed < 100) speed = 100;
+  if (speed > ABSOLUTE_MAX_SPEED) {
+    speed = ABSOLUTE_MAX_SPEED;
+  }
+  if (speed < 100) {
+    speed = 100;
+  }
 
-  stepper1->setSpeedInHz(speed);
-  stepper2->setSpeedInHz(speed);
+  if (stepper1) {
+    stepper1->setSpeedInHz(speed);
+  }
+  if (stepper2) {
+    stepper2->setSpeedInHz(speed);
+  }
 }
 
 void stopDualPumps() {
-  if (stepper1) stepper1->stopMove();
-  if (stepper2) stepper2->stopMove();
+  if (stepper1) {
+    stepper1->stopMove();
+  }
+  if (stepper2) {
+    stepper2->stopMove();
+  }
 }
 
 // -------------------------------------------------------------------------
@@ -623,16 +879,21 @@ void startEmptyingProcess() {
   rtcWasNormal = 0;
 
   currentState = STATE_DRAINING_ZERO;
-  drainStartPos = stepper1->getCurrentPosition();
+  drainStartPos = getLogicalMotorPosition();
 
-  drainTargetSteps = convertRungToAbsoluteSteps(TOTAL_RUNGS);
-  if (drainTargetSteps <= 0) drainTargetSteps = 24000;
+  drainTargetSteps = convertRungToAbsoluteSteps(TOTAL_RUNGS, true);
+  if (drainTargetSteps <= 0) {
+    drainTargetSteps = 24000;
+  }
 
   setDriversEnabled(true);
-  stepper1->setSpeedInHz(DRAIN_SPEED);
-  stepper2->setSpeedInHz(DRAIN_SPEED);
-  stepper1->moveTo(drainStartPos - drainTargetSteps);
-  stepper2->moveTo(drainStartPos - drainTargetSteps);
+  if (stepper1) {
+    stepper1->setSpeedInHz(DRAIN_SPEED);
+  }
+  if (stepper2) {
+    stepper2->setSpeedInHz(DRAIN_SPEED);
+  }
+  moveLogicalMotorTo(drainStartPos - drainTargetSteps);
 
   Serial.printf("\n[HOMING] draining during %ld steps.\n", drainTargetSteps);
 }
@@ -646,8 +907,12 @@ void stopEmptyingProcess() {
 }
 
 void confirmPhysicalZero() {
-  if (stepper1) stepper1->forceStopAndNewPosition(0);
-  if (stepper2) stepper2->forceStopAndNewPosition(0);
+  if (stepper1) {
+    stepper1->forceStopAndNewPosition(0);
+  }
+  if (stepper2) {
+    stepper2->forceStopAndNewPosition(0);
+  }
 
   digitalWrite(LED_PIN, LOW);
   isHomed = true;
@@ -695,26 +960,39 @@ void processCalibrationCommand(String command) {
     }
   }
 
-  // 4. launch step by step calibration (only from IDLE, tank empty)
+  // 4. launch step by step calibration (only from IDLE, starting from current rung)
   else if (command == "CALIB:BEGIN_STEPS") {
     if (currentState == STATE_IDLE) {
-      if (!isHomed || stepper1->getCurrentPosition() != 0) {
-        Serial.println("[CALIB] Refused : tank must be empty (send SYS:HOME then EMPTY_OK).");
+      if (!isHomed) {
+        Serial.println("[CALIB] Refused : position unknown (send SYS:HOME then EMPTY_OK, or set rung first).");
         return;
       }
+
+      int startRung = static_cast<int>(lroundf(getFractionalRungFromPosition(false)));
+      if (startRung < 0) {
+        startRung = 0;
+      }
+      if (startRung >= maxTargetRungCoef120) {
+        Serial.printf("[CALIB] Refused : already at or above target rung %d.\n", maxTargetRungCoef120);
+        return;
+      }
+
       stopDualPumps();
-      stepper1->setCurrentPosition(0);
-      stepper2->setCurrentPosition(0);
-      currentCalibrationRung = 0;
+      setLogicalMotorPosition(0);
+
+      currentCalibrationRung = startRung;
       currentState = STATE_CALIBRATING;
-      Serial.printf("[CALIB] Calibration started. Target high tide Coef 120 : rung %d/%d\n",
-                    maxTargetRungCoef120, TOTAL_RUNGS);
+      Serial.printf("[CALIB] Calibration started from rung %d. Target high tide Coef 120 : rung %d/%d\n",
+                    currentCalibrationRung, maxTargetRungCoef120, TOTAL_RUNGS);
 
       setDriversEnabled(true);
-      stepper1->setSpeedInHz(CALIB_SPEED);
-      stepper2->setSpeedInHz(CALIB_SPEED);
-      stepper1->runForward();
-      stepper2->runForward();
+      if (stepper1) {
+        stepper1->setSpeedInHz(CALIB_SPEED);
+      }
+      if (stepper2) {
+        stepper2->setSpeedInHz(CALIB_SPEED);
+      }
+      runLogicalMotorsForward();
     }
   }
 
@@ -722,35 +1000,47 @@ void processCalibrationCommand(String command) {
   else if (command == "PUMP:UP") {
     if (currentState == STATE_CALIBRATING) {
       setDriversEnabled(true);
-      stepper1->setSpeedInHz(CALIB_SPEED);
-      stepper2->setSpeedInHz(CALIB_SPEED);
-      stepper1->runForward();
-      stepper2->runForward();
+      if (stepper1) {
+        stepper1->setSpeedInHz(CALIB_SPEED);
+      }
+      if (stepper2) {
+        stepper2->setSpeedInHz(CALIB_SPEED);
+      }
+      runLogicalMotorsForward();
+      logCurrentSteppersStatus("FILL / UP");
     }
   }
   else if (command == "PUMP:DOWN") {
     if (currentState == STATE_CALIBRATING) {
       setDriversEnabled(true);
-      stepper1->setSpeedInHz(CALIB_SPEED);
-      stepper2->setSpeedInHz(CALIB_SPEED);
-      stepper1->runBackward();
-      stepper2->runBackward();
+      if (stepper1) {
+        stepper1->setSpeedInHz(CALIB_SPEED);
+      }
+      if (stepper2) {
+        stepper2->setSpeedInHz(CALIB_SPEED);
+      }
+      runLogicalMotorsBackward();
+      logCurrentSteppersStatus("EMPTY / DOWN");
     }
   }
   else if (command == "PUMP:STOP") {
     if (currentState == STATE_DRAINING_ZERO) {
       stopEmptyingProcess();
+      logCurrentSteppersStatus("STOP (DRAIN)");
     } else if (currentState == STATE_CALIBRATING) {
       stopDualPumps();
+      logCurrentSteppersStatus("STOP");
     }
   }
 
   // 6. Validation of current rung index (water has reached the rung)
   else if (command == "CALIB:NEXT") {
-    if (currentState != STATE_CALIBRATING) return;
+    if (currentState != STATE_CALIBRATING) {
+      return;
+    }
 
     stopDualPumps();
-    long stepsMade = stepper1->getCurrentPosition();
+    long stepsMade = getLogicalMotorPosition();
 
     if (stepsMade <= 0) {
       Serial.printf("[CALIB] Refused : %ld steps since last rung (must be > 0). Use PUMP:UP.\n", stepsMade);
@@ -758,10 +1048,10 @@ void processCalibrationCommand(String command) {
     }
 
     if (currentCalibrationRung < maxTargetRungCoef120) {
-      currentCalibrationRung++;
+      currentCalibrationRung = currentCalibrationRung + 1;
       saveRelativeRung(currentCalibrationRung, stepsMade);
 
-      long totalAccumulatedSteps = convertRungToAbsoluteSteps(currentCalibrationRung);
+      long totalAccumulatedSteps = convertRungToAbsoluteSteps(currentCalibrationRung, false);
 
       Serial.println("==========================================");
       Serial.printf("[CALIB] Rung validated : %d / %d (Target Coef 120 : %d)\n",
@@ -770,17 +1060,19 @@ void processCalibrationCommand(String command) {
       Serial.printf("[CALIB] total steps recorded : %ld steps\n", totalAccumulatedSteps);
       Serial.println("==========================================");
 
-      stepper1->setCurrentPosition(0);
-      stepper2->setCurrentPosition(0);
+      setLogicalMotorPosition(0);
 
       if (currentCalibrationRung >= maxTargetRungCoef120) {
         finishCalibration();
       } else {
         setDriversEnabled(true);
-        stepper1->setSpeedInHz(CALIB_SPEED);
-        stepper2->setSpeedInHz(CALIB_SPEED);
-        stepper1->runForward();
-        stepper2->runForward();
+        if (stepper1) {
+          stepper1->setSpeedInHz(CALIB_SPEED);
+        }
+        if (stepper2) {
+          stepper2->setSpeedInHz(CALIB_SPEED);
+        }
+        runLogicalMotorsForward();
       }
     }
   }
@@ -790,9 +1082,8 @@ void processCalibrationCommand(String command) {
     if (currentState == STATE_CALIBRATING) {
       stopDualPumps();
 
-      long absolutePos = convertRungToAbsoluteSteps(currentCalibrationRung) + stepper1->getCurrentPosition();
-      stepper1->setCurrentPosition(absolutePos);
-      stepper2->setCurrentPosition(absolutePos);
+      long absolutePos = convertRungToAbsoluteSteps(currentCalibrationRung, false) + getLogicalMotorPosition();
+      setLogicalMotorPosition(absolutePos);
 
       currentState = STATE_IDLE;
       savePositionsToRTC();
@@ -811,13 +1102,12 @@ void finishCalibration() {
     lastValidStep = rungRelativeSteps[currentCalibrationRung - 1];
   }
 
-  for (int i = currentCalibrationRung; i < TOTAL_RUNGS; i++) {
+  for (int i = currentCalibrationRung; i < TOTAL_RUNGS; i = i + 1) {
     saveRelativeRung(i + 1, lastValidStep);
   }
 
-  long totalStepsCurrent = convertRungToAbsoluteSteps(currentCalibrationRung);
-  stepper1->setCurrentPosition(totalStepsCurrent);
-  stepper2->setCurrentPosition(totalStepsCurrent);
+  long totalStepsCurrent = convertRungToAbsoluteSteps(currentCalibrationRung, false);
+  setLogicalMotorPosition(totalStepsCurrent);
 
   isSynced = true;
   currentState = STATE_IDLE;
@@ -831,7 +1121,9 @@ void finishCalibration() {
 }
 
 void saveRelativeRung(int rungIndex, long steps) {
-  if (rungIndex < 1 || rungIndex > TOTAL_RUNGS) return;
+  if (rungIndex < 1 || rungIndex > TOTAL_RUNGS) {
+    return;
+  }
   rungRelativeSteps[rungIndex - 1] = steps;
 
   String key = "rung_" + String(rungIndex);
@@ -842,7 +1134,7 @@ void loadCalibrationFromFlash() {
   const long DEFAULT_RUNG_STEPS = 5142857;
   bool initializedFromDefault = false;
 
-  for (int i = 1; i <= TOTAL_RUNGS; i++) {
+  for (int i = 1; i <= TOTAL_RUNGS; i = i + 1) {
     String key = "rung_" + String(i);
     if (!preferences.isKey(key.c_str())) {
       preferences.putLong(key.c_str(), DEFAULT_RUNG_STEPS);
@@ -863,6 +1155,13 @@ void loadCalibrationFromFlash() {
   } else {
     Serial.println("[SYSTEM] Calibration loaded from Flash.");
   }
+
+  Serial.println("[LOG] Calibration values per rung :");
+  for (int i = 1; i <= TOTAL_RUNGS; i = i + 1) {
+    long absSteps = convertRungToAbsoluteSteps(i, false);
+    Serial.printf("  - Rung %2d : relative = %ld steps | absolute = %ld steps\n",
+                  i, rungRelativeSteps[i - 1], absSteps);
+  }
 }
 
 // -------------------------------------------------------------------------
@@ -876,10 +1175,12 @@ bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coef
 
   float newMean = (highTideHeight + lowTideHeight) / 2.0f;
   float observedHalfRange = (highTideHeight - lowTideHeight) / 2.0f;
-  float halfRange120      = observedHalfRange * (120.0f / (float)coefficient);
+  float halfRange120      = observedHalfRange * (120.0f / static_cast<float>(coefficient));
 
-  float newStep = halfRange120 / (float)MEAN_LEVEL_RUNG_INDEX;
-  if (newStep <= 0.0f) return false;
+  float newStep = halfRange120 / static_cast<float>(MEAN_LEVEL_RUNG_INDEX);
+  if (newStep <= 0.0f) {
+    return false;
+  }
 
   meanWaterLevelHeight = newMean;
   stepHeightPerRung    = newStep;
@@ -887,19 +1188,33 @@ bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coef
 
   maxTargetRungCoef120 = 2 * MEAN_LEVEL_RUNG_INDEX;
 
-  Serial.printf("[SCALE] Half tide (rung %i) : %.2f m | height/rung : %.3f m | Low tide Coef 120 (Rung 0) : %.2f m\n",
+  Serial.printf("[SCALE] Half tide (rung %f) : %.2f m | height/rung : %.3f m | Low tide Coef 120 (Rung 0) : %.2f m\n",
                 MEAN_LEVEL_RUNG_INDEX, meanWaterLevelHeight, stepHeightPerRung, meanWaterLevelHeight - halfRange120);
   return true;
 }
 
 float convertHeightToRungIndex(float height) {
-  if (!scaleValid || stepHeightPerRung <= 0.0f) return (float)MEAN_LEVEL_RUNG_INDEX;
+  if (!scaleValid || stepHeightPerRung <= 0.0f) {
+    return static_cast<float>(MEAN_LEVEL_RUNG_INDEX);
+  }
 
-  float heightDifference = height - meanWaterLevelHeight;
-  float fractionalRung = (float)MEAN_LEVEL_RUNG_INDEX + (heightDifference / stepHeightPerRung);
+  float fractionalRung = 0.0f;
 
-  if (isnan(fractionalRung) || fractionalRung < 0.0f) return 0.0f;
-  if (fractionalRung > (float)TOTAL_RUNGS) return (float)TOTAL_RUNGS;
+  if (HIGH_COEFF && (dailyHighTideHeight > dailyLowTideHeight)) {
+    float span = dailyHighTideHeight - dailyLowTideHeight;
+    float ratio = (height - dailyLowTideHeight) / span;
+    fractionalRung = ratio * static_cast<float>(maxTargetRungCoef120);
+  } else {
+    float heightDifference = height - meanWaterLevelHeight;
+    fractionalRung = static_cast<float>(MEAN_LEVEL_RUNG_INDEX) + (heightDifference / stepHeightPerRung);
+  }
+
+  if (isnan(fractionalRung) || fractionalRung < 0.0f) {
+    return 0.0f;
+  }
+  if (fractionalRung > static_cast<float>(TOTAL_RUNGS)) {
+    return static_cast<float>(TOTAL_RUNGS);
+  }
 
   return fractionalRung;
 }
@@ -924,12 +1239,18 @@ bool waitForNtp(unsigned long timeoutMs) {
 
 bool refreshTideData() {
   lastApiAttempt = millis();
-  if (lastApiAttempt == 0) lastApiAttempt = 1;
+  if (lastApiAttempt == 0) {
+    lastApiAttempt = 1;
+  }
 
   struct tm today;
-  if (!getLocalTime(&today, 0)) return false;
+  if (!getLocalTime(&today, 0)) {
+    return false;
+  }
 
-  if (today.tm_mday != lastFetchedDay) hourlyLevelsValid = false;
+  if (today.tm_mday != lastFetchedDay) {
+    hourlyLevelsValid = false;
+  }
 
   bool okScale = getTideExtremaAndComputeScale(today);
   delay(1000);
@@ -946,9 +1267,11 @@ bool refreshTideData() {
 }
 
 bool httpGetJson(const String& url, JsonDocument& doc) {
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
 
-  for (int attempt = 1; attempt <= 2; attempt++) {
+  for (int attempt = 1; attempt <= 2; attempt = attempt + 1) {
     HTTPClient http;
     http.setTimeout(15000);
     http.useHTTP10(true);
@@ -972,7 +1295,9 @@ bool httpGetJson(const String& url, JsonDocument& doc) {
     }
     secureClient.stop();
 
-    if (ok) return true;
+    if (ok) {
+      return true;
+    }
     delay(1000);
   }
   return false;
@@ -983,22 +1308,28 @@ bool getTideExtremaAndComputeScale(const struct tm& day) {
   strftime(dateStr, sizeof(dateStr), "%Y-%m-%d", &day);
 
   String baseUrl = "https://api-maree.fr/tide-extrema?";
-  baseUrl += "site=" + String(siteId);
-  baseUrl += "&from=" + String(dateStr);
-  baseUrl += "&to=" + String(dateStr);
-  baseUrl += "&tz=Europe/Paris";
+  baseUrl = baseUrl + "site=" + String(siteId);
+  baseUrl = baseUrl + "&from=" + String(dateStr);
+  baseUrl = baseUrl + "&to=" + String(dateStr);
+  baseUrl = baseUrl + "&tz=Europe/Paris";
   Serial.println(baseUrl + "&key=***");
 
   JsonDocument doc;
-  if (!httpGetJson(baseUrl + "&key=" + String(apiKey), doc)) return false;
+  if (!httpGetJson(baseUrl + "&key=" + String(apiKey), doc)) {
+    return false;
+  }
 
   JsonArray dataArray = doc["data"].as<JsonArray>();
-  if (dataArray.isNull() || dataArray.size() == 0) return false;
+  if (dataArray.isNull() || dataArray.size() == 0) {
+    return false;
+  }
 
   JsonArray extremaArray = dataArray[0]["extrema"].as<JsonArray>();
-  if (extremaArray.isNull() || extremaArray.size() == 0) return false;
+  if (extremaArray.isNull() || extremaArray.size() == 0) {
+    return false;
+  }
 
-  for (int i = 0; i < MAX_DAILY_EXTREMA; i++) {
+  for (int i = 0; i < MAX_DAILY_EXTREMA; i = i + 1) {
     dailyExtrema[i].valid = false;
     dailyExtrema[i].isHigh = false;
     dailyExtrema[i].hour = -1;
@@ -1008,20 +1339,28 @@ bool getTideExtremaAndComputeScale(const struct tm& day) {
   dailyExtremaCount = 0;
   dailyExtremaValid = false;
 
-  float lowestTideHeight = 99.0;
-  float highestTideHeight = -99.0;
+  float lowestTideHeight = 99.0f;
+  float highestTideHeight = -99.0f;
   int currentCoefficient = 0;
 
   for (JsonObject item : extremaArray) {
-    if (!item["height"].is<float>()) continue;
+    if (!item["height"].is<float>()) {
+      continue;
+    }
     float h = item["height"].as<float>();
-    if (h < lowestTideHeight) lowestTideHeight = h;
-    if (h > highestTideHeight) highestTideHeight = h;
+    if (h < lowestTideHeight) {
+      lowestTideHeight = h;
+    }
+    if (h > highestTideHeight) {
+      highestTideHeight = h;
+    }
 
     JsonVariant c = item["coef"];
     if (!c.isNull()) {
       int v = c.as<int>();
-      if (v > 0) currentCoefficient = v;
+      if (v > 0) {
+        currentCoefficient = v;
+      }
     }
 
     if (dailyExtremaCount < MAX_DAILY_EXTREMA) {
@@ -1035,10 +1374,10 @@ bool getTideExtremaAndComputeScale(const struct tm& day) {
       }
 
       int tIndex = dtStr.indexOf('T');
-      if (tIndex >= 0 && (int)dtStr.length() >= tIndex + 6) {
+      if (tIndex >= 0 && static_cast<int>(dtStr.length()) >= tIndex + 6) {
         parsedHour = dtStr.substring(tIndex + 1, tIndex + 3).toInt();
         parsedMinute = dtStr.substring(tIndex + 4, tIndex + 6).toInt();
-      } else if (dtStr.indexOf(':') >= 2 && (int)dtStr.length() >= 5) {
+      } else if (dtStr.indexOf(':') >= 2 && static_cast<int>(dtStr.length()) >= 5) {
         parsedHour = dtStr.substring(0, 2).toInt();
         parsedMinute = dtStr.substring(3, 5).toInt();
       }
@@ -1057,9 +1396,12 @@ bool getTideExtremaAndComputeScale(const struct tm& day) {
       dailyExtrema[dailyExtremaCount].hour = parsedHour;
       dailyExtrema[dailyExtremaCount].minute = parsedMinute;
       dailyExtrema[dailyExtremaCount].height = h;
-      dailyExtremaCount++;
+      dailyExtremaCount = dailyExtremaCount + 1;
     }
   }
+
+  dailyLowTideHeight = lowestTideHeight;
+  dailyHighTideHeight = highestTideHeight;
 
   bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, currentCoefficient);
   if (scaleOk && dailyExtremaCount > 0) {
@@ -1076,7 +1418,7 @@ bool getWaterLevels(const struct tm& day) {
   strftime(dateFrom, sizeof(dateFrom), "%Y-%m-%dT00:00", &day);
 
   struct tm tomorrowInfo = day;
-  tomorrowInfo.tm_mday += 1;
+  tomorrowInfo.tm_mday = tomorrowInfo.tm_mday + 1;
   tomorrowInfo.tm_isdst = -1;
   mktime(&tomorrowInfo);
 
@@ -1084,22 +1426,29 @@ bool getWaterLevels(const struct tm& day) {
   strftime(dateTo, sizeof(dateTo), "%Y-%m-%dT00:00", &tomorrowInfo);
 
   String baseUrl = "https://api-maree.fr/water-levels?";
-  baseUrl += "site=" + String(siteId);
-  baseUrl += "&from=" + String(dateFrom);
-  baseUrl += "&to=" + String(dateTo);
-  baseUrl += "&step=60";
-  baseUrl += "&tz=Europe/Paris";
+  baseUrl = baseUrl + "site=" + String(siteId);
+  baseUrl = baseUrl + "&from=" + String(dateFrom);
+  baseUrl = baseUrl + "&to=" + String(dateTo);
+  baseUrl = baseUrl + "&step=60";
+  baseUrl = baseUrl + "&tz=Europe/Paris";
   Serial.println(baseUrl + "&key=***");
 
   JsonDocument doc;
-  if (!httpGetJson(baseUrl + "&key=" + String(apiKey), doc)) return false;
+  if (!httpGetJson(baseUrl + "&key=" + String(apiKey), doc)) {
+    return false;
+  }
 
   JsonArray dataArray = doc["data"].as<JsonArray>();
-  if (dataArray.isNull()) return false;
+  if (dataArray.isNull()) {
+    return false;
+  }
 
   float levels[LEVEL_SLOTS];
   bool filled[LEVEL_SLOTS];
-  for (int i = 0; i < LEVEL_SLOTS; i++) { levels[i] = 0.0f; filled[i] = false; }
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    levels[i] = 0.0f;
+    filled[i] = false;
+  }
 
   for (JsonObject item : dataArray) {
     String dtStr;
@@ -1108,44 +1457,72 @@ bool getWaterLevels(const struct tm& day) {
     } else {
       dtStr = item["time"].as<String>();
     }
-    if (!item["height"].is<float>()) continue;
+    if (!item["height"].is<float>()) {
+      continue;
+    }
 
     int tIndex = dtStr.indexOf('T');
-    if (tIndex < 10 || (int)dtStr.length() < tIndex + 3) continue;
+    if (tIndex < 10 || static_cast<int>(dtStr.length()) < tIndex + 3) {
+      continue;
+    }
 
     String datePart = dtStr.substring(0, tIndex);
     int hour = dtStr.substring(tIndex + 1, tIndex + 3).toInt();
-    if (hour < 0 || hour > 23) continue;
+    if (hour < 0 || hour > 23) {
+      continue;
+    }
 
     int idx;
-    if (datePart == todayStr) idx = hour;
-    else if (hour == 0)       idx = 24;
-    else continue;
+    if (datePart == todayStr) {
+      idx = hour;
+    } else if (hour == 0) {
+      idx = 24;
+    } else {
+      continue;
+    }
 
-    if (filled[idx]) continue;
+    if (filled[idx]) {
+      continue;
+    }
 
     levels[idx] = item["height"].as<float>();
     filled[idx] = true;
   }
 
   int count = 0;
-  for (int i = 0; i < LEVEL_SLOTS; i++) if (filled[i]) count++;
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    if (filled[i]) {
+      count = count + 1;
+    }
+  }
   if (count < 20) {
     Serial.printf("[API] Not enough water levels received (%d/%d).\n", count, LEVEL_SLOTS);
     return false;
   }
 
   // Fill missing slots (DST day, missing values) by linear interpolation
-  for (int i = 0; i < LEVEL_SLOTS; i++) {
-    if (filled[i]) continue;
-    int p = i - 1; while (p >= 0 && !filled[p]) p--;
-    int n = i + 1; while (n < LEVEL_SLOTS && !filled[n]) n++;
-    if (p >= 0 && n < LEVEL_SLOTS) levels[i] = levels[p] + (levels[n] - levels[p]) * (float)(i - p) / (float)(n - p);
-    else if (p >= 0)               levels[i] = levels[p];
-    else                           levels[i] = levels[n];
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    if (filled[i]) {
+      continue;
+    }
+    int p = i - 1;
+    while (p >= 0 && !filled[p]) {
+      p = p - 1;
+    }
+    int n = i + 1;
+    while (n < LEVEL_SLOTS && !filled[n]) {
+      n = n + 1;
+    }
+    if (p >= 0 && n < LEVEL_SLOTS) {
+      levels[i] = levels[p] + (levels[n] - levels[p]) * static_cast<float>(i - p) / static_cast<float>(n - p);
+    } else if (p >= 0) {
+      levels[i] = levels[p];
+    } else {
+      levels[i] = levels[n];
+    }
   }
 
-  for (int i = 0; i < LEVEL_SLOTS; i++) {
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
     hourlyWaterLevels[i] = levels[i];
     const char* suffix = "";
     if (i == 24) {
@@ -1169,17 +1546,19 @@ void printLocalTime() {
   Serial.println(&timeInfo, "%A %d %B %Y %H:%M:%S");
 }
 
-int getCurrentRungFromPosition() {
+int getCurrentRungFromPosition(bool forEmptying) {
   if (currentState == STATE_CALIBRATING) {
     return currentCalibrationRung;
   }
 
-  long currentPos = stepper1->getCurrentPosition();
-  if (currentPos <= 0) return 0;
+  long currentPos = getLogicalMotorPosition();
+  if (currentPos <= 0) {
+    return 0;
+  }
 
   long accumulatedSteps = 0;
-  for (int i = 0; i < TOTAL_RUNGS; i++) {
-    accumulatedSteps += rungRelativeSteps[i];
+  for (int i = 0; i < TOTAL_RUNGS; i = i + 1) {
+    accumulatedSteps = accumulatedSteps + getEffectiveRungSteps(i, forEmptying);
     if (currentPos < accumulatedSteps) {
       return i;
     }
@@ -1188,12 +1567,12 @@ int getCurrentRungFromPosition() {
   return TOTAL_RUNGS;
 }
 
-float getFractionalRungFromPosition() {
+float getFractionalRungFromPosition(bool forEmptying) {
   if (currentState == STATE_CALIBRATING) {
     return static_cast<float>(currentCalibrationRung);
   }
 
-  long currentPos = stepper1->getCurrentPosition();
+  long currentPos = getLogicalMotorPosition();
   if (currentPos <= 0) {
     return 0.0f;
   }
@@ -1201,8 +1580,8 @@ float getFractionalRungFromPosition() {
   long previousSteps = 0;
   long accumulatedSteps = 0;
 
-  for (int i = 0; i < TOTAL_RUNGS; i++) {
-    long stepSpan = rungRelativeSteps[i];
+  for (int i = 0; i < TOTAL_RUNGS; i = i + 1) {
+    long stepSpan = getEffectiveRungSteps(i, forEmptying);
     accumulatedSteps = previousSteps + stepSpan;
 
     if (currentPos < accumulatedSteps) {
@@ -1234,14 +1613,9 @@ void setFractionalRungPosition(float targetRung) {
     targetRung = static_cast<float>(TOTAL_RUNGS);
   }
 
-  long targetSteps = convertFractionalRungToAbsoluteSteps(targetRung);
+  long targetSteps = convertFractionalRungToAbsoluteSteps(targetRung, false);
 
-  if (stepper1) {
-    stepper1->setCurrentPosition(targetSteps);
-  }
-  if (stepper2) {
-    stepper2->setCurrentPosition(targetSteps);
-  }
+  setLogicalMotorPosition(targetSteps);
 
   isHomed = true;
   isSynced = true;
@@ -1257,16 +1631,31 @@ void setFractionalRungPosition(float targetRung) {
 
   Serial.println("==========================================");
   Serial.printf("[SYSTEM] Position manually set to rung %.2f -> Target steps : %ld (isSynced = true)\n", targetRung, targetSteps);
-  Serial.println("[LOG] Values for each rung :");
-  for (int i = 1; i <= TOTAL_RUNGS; i++) {
-    long absSteps = convertRungToAbsoluteSteps(i);
+ /* Serial.println("[LOG] Values for each rung :");
+  for (int i = 1; i <= TOTAL_RUNGS; i = i + 1) {
+    long absSteps = convertRungToAbsoluteSteps(i, false);
     Serial.printf("  - Rung %2d : relatif = %5ld steps | absolute = %6ld steps\n",
                   i, rungRelativeSteps[i - 1], absSteps);
-  }
+  }*/
   Serial.println("==========================================");
 
   if (currentState == STATE_NORMAL) {
     lastUpdateMinutesKey = 0xFFFFFFFFUL;
     updateCurrentTideLevel();
   }
+}
+
+float getCurrentTideTargetRung() {
+  if (!scaleValid || !hourlyLevelsValid) {
+    return -1.0f;
+  }
+
+  struct tm timeInfo;
+  if (!getLocalTime(&timeInfo, 0)) {
+    return -1.0f;
+  }
+
+  float nowMinutes = static_cast<float>(timeInfo.tm_hour * 60 + timeInfo.tm_min) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
+  float currentHeight = getInterpolatedWaterLevelAtMinutes(nowMinutes);
+  return convertHeightToRungIndex(currentHeight);
 }
