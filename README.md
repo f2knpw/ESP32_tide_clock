@@ -10,3 +10,6 @@ PCB and 3d models are accessible on PCBWay shared project : https://www.pcbway.c
 All this is open source open hardware
 
 source code is here : https://github.com/f2knpw/ESP32_tide_clock/blob/master/ESP32_tideClock.ino
+
+See video on Youtube:
+[![](https://img.youtube.com/vi/6TPn3TAGhwE/0.jpg)](https://www.youtube.com/watch?v=6TPn3TAGhwE)
