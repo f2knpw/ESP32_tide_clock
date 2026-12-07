@@ -26,25 +26,11 @@ Ticker ticker;
 #define STEPPER_REVERSE
 
 // Facteur de compensation des pas en vidage par rapport au remplissage
-const float DRAIN_STEP_FACTOR = 0.3137f;
+const float DRAIN_STEP_FACTOR = 0.7f ; //0.3137f;
 
 // true = tide is always at coeff 120 (low tide -> rung 0, high tide -> maxTargetRungCoef120)
 // false = tide is proportionnal to current tide coefficient
 bool HIGH_COEFF = true;
-
-// Slight over-travel to achieve natural depressurization of the pumps at each extreme (low tide / high tide and coeff120)
-const long OVER_HOMING_STEPS = 500000;
-
-enum AutoHomeKind {
-  AUTO_HOME_NONE,
-  AUTO_HOME_LOW_TIDE,
-  AUTO_HOME_HIGH_TIDE
-};
-
-AutoHomeKind activeAutoHome = AUTO_HOME_NONE;
-int activeAutoHomeExtremumIndex = -1;
-int lastAutoHomeExtremumIndex = -1;
-int lastAutoHomeDay = -1;
 
 // -------------------------------------------------------------------------
 // RAM RTC
@@ -68,7 +54,7 @@ const unsigned long WIFI_CHECK_INTERVAL_MS = 30000UL;
 unsigned long lastWifiCheck = 0;
 
 // --- API Maree ---
-const char* apiKey = "0ae_YOUT_API_KEY_9aaf"; //https://api-maree.fr/ --> for French Atlantic tides
+const char* apiKey = "0ae3__YOUR_API_KEY_aaf"; //https://api-maree.fr/ --> for French Atlantic tides
 const char* siteId = "boucau-bayonne-biarritz";
 //attibution : Données de marée fournies par api-maree.fr sous licence CC BY, calculées à partir de composantes harmoniques Ifremer / PREVIMER, elles-mêmes sous licence CC BY.
 const unsigned long API_RETRY_INTERVAL_MS = 10UL * 60UL * 1000UL; // retry every 10 min on failure
@@ -95,7 +81,7 @@ FastAccelStepper *stepper1 = NULL;
 FastAccelStepper *stepper2 = NULL;
 
 // --- Speeds & Tide Update Timing ---
-const uint32_t ABSOLUTE_MAX_SPEED     = 10000;
+const uint32_t ABSOLUTE_MAX_SPEED     = 9000;
 const uint32_t DRAIN_SPEED            = 8000; //almost 3h to fully drain the rock
 const uint32_t CALIB_SPEED            = 8000; // 1 rung needs 3300 steps/s speed
 const uint32_t MOTOR_ACCEL            = 3000;
@@ -472,29 +458,6 @@ void loop() {
     motorsMoving = true;
   }
 
-  // Finalisation du recalage automatique à marée haute ou basse une fois le sur-déplacement terminé
-  if (activeAutoHome != AUTO_HOME_NONE && !motorsMoving) {
-    if (activeAutoHome == AUTO_HOME_LOW_TIDE) {
-      setLogicalMotorPosition(0);
-      isHomed = true;
-      isSynced = true;
-      lastAutoHomeExtremumIndex = activeAutoHomeExtremumIndex;
-      savePositionsToRTC();
-      Serial.printf("[AUTO_HOME] Recalé à 0 pas (rung 0 - basse mer #%d).\n", activeAutoHomeExtremumIndex);
-    } else if (activeAutoHome == AUTO_HOME_HIGH_TIDE) {
-      long highRungSteps = convertRungToAbsoluteSteps(maxTargetRungCoef120, false);
-      setLogicalMotorPosition(highRungSteps);
-      isHomed = true;
-      isSynced = true;
-      lastAutoHomeExtremumIndex = activeAutoHomeExtremumIndex;
-      savePositionsToRTC();
-      Serial.printf("[AUTO_HOME] Recalé à %ld pas (rung %d - pleine mer #%d).\n",
-                    highRungSteps, maxTargetRungCoef120, activeAutoHomeExtremumIndex);
-    }
-    activeAutoHome = AUTO_HOME_NONE;
-    activeAutoHomeExtremumIndex = -1;
-  }
-
   if (currentState == STATE_IDLE) {
     setDriversEnabled(false);
   } else if (currentState == STATE_NORMAL && !motorsMoving) {
@@ -594,11 +557,19 @@ void savePositionsToRTC() {
       strftime(timeBuffer, sizeof(timeBuffer), "%H:%M", &timeinfo);
     }
 
+    float speedStepsPerSec = 0.0f;
+
+    if (stepper1 && stepper1->isRunning()) {
+      int32_t speedMilliHz = stepper1->getSpeedInMilliHz();
+      speedStepsPerSec = fabsf(static_cast<float>(speedMilliHz)) / 1000.0f;
+    }
+
     Serial.printf(
-      "[LOG] [%s] Steppers (Abs) : %ld steps  | Rung : %.2f | Enable : %d \n",
+      "[LOG] [%s] Steppers (Abs) : %ld steps  | Rung : %.2f | Speed : %.1f steps/s | Enable : %d \n",
       timeBuffer,
       p1,
       currentRung,
+      speedStepsPerSec,
       !digitalRead(ENABLE_PIN)
     );
 
@@ -756,50 +727,6 @@ void updateCurrentTideLevel() {
     effectiveDeltaSteps = lroundf(static_cast<float>(rawDeltaSteps) * DRAIN_STEP_FACTOR);
   }
   long commandedTargetSteps = currentPosition + effectiveDeltaSteps;
-
-  // Auto-homing sur chaque pleine mer / basse mer du jour en mode HIGH_COEFF
-  // Déclenche dès que la fenêtre du créneau cible approche ou dépasse l'horaire de l'extrême (sans exiger d'atteindre maxTargetRungCoef120)
-  if (HIGH_COEFF && activeAutoHome == AUTO_HOME_NONE && dailyExtremaValid) {
-    if (timeInfo.tm_mday != lastAutoHomeDay) {
-      lastAutoHomeDay = timeInfo.tm_mday;
-      lastAutoHomeExtremumIndex = -1;
-    }
-
-    int targetTotalMinutes = static_cast<int>(lroundf(targetMinutes));
-    int matchedIndex = -1;
-    int windowMinutes = static_cast<int>(TIDE_UPDATE_MINUTES);
-
-    for (int i = 0; i < dailyExtremaCount; i = i + 1) {
-      if (!dailyExtrema[i].valid || dailyExtrema[i].hour < 0 || dailyExtrema[i].minute < 0) {
-        continue;
-      }
-      int extremumMinutes = dailyExtrema[i].hour * 60 + dailyExtrema[i].minute;
-      int deltaMinutes = targetTotalMinutes - extremumMinutes;
-
-      if (deltaMinutes >= -windowMinutes && deltaMinutes <= windowMinutes) {
-        matchedIndex = i;
-        break;
-      }
-    }
-
-    if (matchedIndex >= 0 && matchedIndex != lastAutoHomeExtremumIndex) {
-      activeAutoHomeExtremumIndex = matchedIndex;
-      if (dailyExtrema[matchedIndex].isHigh) {
-        activeAutoHome = AUTO_HOME_HIGH_TIDE;
-        commandedTargetSteps = commandedTargetSteps + OVER_HOMING_STEPS;
-        Serial.printf("[AUTO_HOME] high tide #%d (%02d:%02d) -> over filling %ld steps to rung %d.\n",
-                      matchedIndex, dailyExtrema[matchedIndex].hour, dailyExtrema[matchedIndex].minute,
-                      OVER_HOMING_STEPS, maxTargetRungCoef120);
-      } else {
-        activeAutoHome = AUTO_HOME_LOW_TIDE;
-        long overDrainSteps = lroundf(static_cast<float>(OVER_HOMING_STEPS) * DRAIN_STEP_FACTOR);
-        commandedTargetSteps = commandedTargetSteps - overDrainSteps;
-        Serial.printf("[AUTO_HOME] low tide #%d (%02d:%02d) -> over draining %ld steps to rung 0.\n",
-                      matchedIndex, dailyExtrema[matchedIndex].hour, dailyExtrema[matchedIndex].minute,
-                      overDrainSteps);
-      }
-    }
-  }
 
   long totalMoveDeltaSteps = commandedTargetSteps - currentPosition;
 
@@ -960,11 +887,11 @@ void processCalibrationCommand(String command) {
     }
   }
 
-  // 4. launch step by step calibration (only from IDLE, starting from current rung)
+  // 4. launch step by step calibration (from IDLE or NORMAL, starting from current rung)
   else if (command == "CALIB:BEGIN_STEPS") {
-    if (currentState == STATE_IDLE) {
+    if (currentState == STATE_IDLE || currentState == STATE_NORMAL) {
       if (!isHomed) {
-        Serial.println("[CALIB] Refused : position unknown (send SYS:HOME then EMPTY_OK, or set rung first).");
+        Serial.println("[CALIB] Refused : position unknown (set rung first).");
         return;
       }
 
