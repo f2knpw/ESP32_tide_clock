@@ -15,7 +15,7 @@ See video on Youtube:
 [![](https://img.youtube.com/vi/6TPn3TAGhwE/0.jpg)](https://www.youtube.com/watch?v=6TPn3TAGhwE)
 
 
-# ESP32_tideClock
+# ESP32_tideClock technical description
 
 ESP32 firmware that drives two stepper motors and two LEDs to reflect tide water levels using data from `api-maree.fr`.
 
