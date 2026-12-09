@@ -59,6 +59,9 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     .btn-warning { background: #d97706; } .btn-warning:hover { background: #b45309; }
     .status { font-weight: bold; padding: 6px 12px; border-radius: 6px; display: inline-block; background: #334155; color: #38bdf8; }
     .status-unsynced { background: #7f1d1d; color: #fca5a5; border: 1px solid #ef4444; }
+    .trend-badge { font-weight: bold; padding: 6px 10px; border-radius: 6px; display: inline-block; margin-left: 6px; background: #334155; color: #cbd5e1; }
+    .trend-up { background: #14532d; color: #86efac; }
+    .trend-down { background: #1e3a8a; color: #93c5fd; }
     .input-rung { padding: 10px; width: 90px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: white; text-align: center; font-size: 1rem; font-weight: bold; margin-right: 8px; }
   </style>
 </head>
@@ -69,13 +72,13 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     <p>status : <span id="sys-state" class="status">loading...</span></p>
     <p>current ladder rung : <span id="rung-info" class="status">-</span></p>
     <p>rung target : <span id="rung-target-info" class="status">-</span></p>
-    <p>tide level : <span id="tide-level-info" class="status">-</span></p>
+    <p>tide level : <span id="tide-level-info" class="status">-</span><span id="tide-trend-info" class="trend-badge" title="Tendance marée">-</span></p>
     <p><span id="nearest-tide-1" class="status">-</span></p>
     <p><span id="nearest-tide-2" class="status">-</span></p>
   </div>
 
   <div class="card">
-    <h2>Set current rung -if RUNNING is red-</h2>
+    <h2>Set current rung</h2>
     <input type="number" id="rung-input" min="0" max="24" step="0.1" value="0.0" class="input-rung">
     <button class="btn btn-success" onclick="setRung()">Set Position</button>
   </div>
@@ -90,7 +93,7 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
     <h2>Calibration (fill/stop/empty checking ladder rungs)</h2>
     <button class="btn" onclick="sendCmd('PUMP:UP')">Fill ▲</button>
     <button class="btn btn-danger" onclick="sendCmd('PUMP:STOP')">STOP █</button>
-    <button class="btn" onclick="sendCmd('PUMP:DOWN')">Empty ▼</button>
+    <button class="btn btn-warning" onclick="sendCmd('PUMP:DOWN')">Empty ▼</button>
     <br><br>
     <button class="btn btn-success" onclick="sendCmd('CALIB:NEXT')">Valid & next rung</button>
     <button class="btn btn-danger" onclick="sendCmd('CALIB:END')">End Calibration</button>
@@ -153,10 +156,27 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
             document.getElementById('rung-target-info').innerText = 'N/A';
           }
 
+          const trendEl = document.getElementById('tide-trend-info');
           if (data.tideValid) {
             document.getElementById('tide-level-info').innerText = Number(data.tideLevel).toFixed(2) + ' m';
+            if (data.tideTrend === 'UP') {
+              trendEl.innerText = '▲';
+              trendEl.className = 'trend-badge trend-up';
+              trendEl.title = 'Marée montante';
+            } else if (data.tideTrend === 'DOWN') {
+              trendEl.innerText = '▼';
+              trendEl.className = 'trend-badge trend-down';
+              trendEl.title = 'Marée descendante';
+            } else {
+              trendEl.innerText = '=';
+              trendEl.className = 'trend-badge';
+              trendEl.title = 'Étale';
+            }
           } else {
             document.getElementById('tide-level-info').innerText = 'N/A';
+            trendEl.innerText = '-';
+            trendEl.className = 'trend-badge';
+            trendEl.title = 'Tendance marée';
           }
 
           const nearestList = data.nearestTides;
@@ -223,6 +243,7 @@ void handleStatus() {
 
   bool tideValid = false;
   float tideLevelMeters = 0.0f;
+  String tideTrendStr = "NONE";
   int nowMinutesInt = -1;
   struct tm timeInfo;
   if (getLocalTime(&timeInfo, 0)) {
@@ -275,6 +296,24 @@ void handleStatus() {
     }
   }
 
+  if (nextIdx >= 0 && nextIdx < dailyExtremaCount) {
+    if (dailyExtrema[nextIdx].isHigh) {
+      tideTrendStr = "UP";
+    } else {
+      tideTrendStr = "DOWN";
+    }
+  } else if (tideValid) {
+    float nowMinutesFloat = static_cast<float>(nowMinutesInt) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
+    float futureHeight = getInterpolatedWaterLevelAtMinutes(nowMinutesFloat + 10.0f);
+    if (futureHeight > tideLevelMeters + 0.001f) {
+      tideTrendStr = "UP";
+    } else if (futureHeight < tideLevelMeters - 0.001f) {
+      tideTrendStr = "DOWN";
+    } else {
+      tideTrendStr = "FLAT";
+    }
+  }
+
   String nearestJson = "[";
   int addedCount = 0;
   int selectedIndices[2];
@@ -309,6 +348,7 @@ void handleStatus() {
   json += "\"targetRungValid\":" + targetRungValidJson + ",";
   json += "\"maxRung\":" + String(maxTargetRungCoef120) + ",";
   json += "\"tideLevel\":" + String(tideLevelMeters, 2) + ",";
+  json += "\"tideTrend\":\"" + tideTrendStr + "\",";
   json += "\"tideValid\":" + tideValidJson + ",";
   json += "\"nearestTides\":" + nearestJson;
   json += "}";
