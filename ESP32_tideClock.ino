@@ -25,12 +25,6 @@ Ticker ticker;
 // Décommenter pour inverser le sens de rotation des moteurs pas à pas
 #define STEPPER_REVERSE
 
-// Facteur de compensation des pas en vidage par rapport au remplissage
-const float DRAIN_STEP_FACTOR = 0.7f ; //0.3137f;
-
-// true = tide is always at coeff 120 (low tide -> rung 0, high tide -> maxTargetRungCoef120)
-// false = tide is proportionnal to current tide coefficient
-bool HIGH_COEFF = true;
 
 // -------------------------------------------------------------------------
 // RAM RTC
@@ -54,7 +48,7 @@ const unsigned long WIFI_CHECK_INTERVAL_MS = 30000UL;
 unsigned long lastWifiCheck = 0;
 
 // --- API Maree ---
-const char* apiKey = "0ae3__YOUR_API_KEY_aaf"; //https://api-maree.fr/ --> for French Atlantic tides
+const char* apiKey = "0ae_YOUR_API_KEY_aaf"; //https://api-maree.fr/ --> for French Atlantic tides
 const char* siteId = "boucau-bayonne-biarritz";
 //attibution : Données de marée fournies par api-maree.fr sous licence CC BY, calculées à partir de composantes harmoniques Ifremer / PREVIMER, elles-mêmes sous licence CC BY.
 const unsigned long API_RETRY_INTERVAL_MS = 10UL * 60UL * 1000UL; // retry every 10 min on failure
@@ -73,7 +67,7 @@ unsigned long lastApiAttempt = 0;
 // Configuration PWM LEDC (Compatible ESP32 Core v3.x)
 const int LEDC_FREQ = 5000;     // 5 kHz
 const int LEDC_RES = 8;         // Résolution 8 bits (0 - 255)
-const int LED_BRIGHTNESS = 200;  // Intensity  (~25% de 255)
+const int LED_BRIGHTNESS = 255;  // Intensity  (~100% de 255)
 
 // --- Instances FastAccelStepper ---
 FastAccelStepperEngine engine;
@@ -85,8 +79,13 @@ const uint32_t ABSOLUTE_MAX_SPEED     = 9000;
 const uint32_t DRAIN_SPEED            = 8000; //almost 3h to fully drain the rock
 const uint32_t CALIB_SPEED            = 8000; // 1 rung needs 3300 steps/s speed
 const uint32_t MOTOR_ACCEL            = 3000;
-const unsigned long TIDE_UPDATE_MINUTES = 10UL; // update interval (minutes)
-const float UPDATE_PERCENT            = 66.0f; // % of this interval to fill (needed to compute speed)
+const unsigned long TIDE_UPDATE_MINUTES = 4UL; // update interval (minutes)
+const float UPDATE_PERCENT            = 75.0f; // % of this interval to fill (needed to compute speed)
+const float DRAIN_STEP_FACTOR         = 0.55f ; //factor to multiply steps when draining (to balance difference between filling and draiing)
+bool isDraining = false;
+
+bool HIGH_COEFF = true; // true = tide is always at coeff 120 (low tide -> rung 0, high tide -> maxTargetRungCoef120)
+                        // false = tide is proportionnal to current tide coefficient
 
 // --- state machine and Calibration ---
 enum SystemState {
@@ -565,12 +564,12 @@ void savePositionsToRTC() {
     }
 
     Serial.printf(
-      "[LOG] [%s] Steppers (Abs) : %ld steps  | Rung : %.2f | Speed : %.1f steps/s | Enable : %d \n",
+      "[LOG] [%s] Steppers (Abs) : %ld steps  | Rung : %.2f | Speed : %.1f steps/s | draining : %d \n",
       timeBuffer,
       p1,
       currentRung,
       speedStepsPerSec,
-      !digitalRead(ENABLE_PIN)
+      isDraining
     );
 
     logStepperPosition = millis();
@@ -723,7 +722,9 @@ void updateCurrentTideLevel() {
 
   long rawDeltaSteps = targetStepsUpScale - currentPosition;
   long effectiveDeltaSteps = rawDeltaSteps;
+  isDraining = false;
   if (rawDeltaSteps < 0) {
+    isDraining = true;
     effectiveDeltaSteps = lroundf(static_cast<float>(rawDeltaSteps) * DRAIN_STEP_FACTOR);
   }
   long commandedTargetSteps = currentPosition + effectiveDeltaSteps;
@@ -756,8 +757,8 @@ void updateCurrentTideLevel() {
     modeLabel = "HIGH_COEFF";
   }
 
-  Serial.printf("\n[NORMAL MODE - %s] +%lu min (%.1f s) | Target : %s | %.3f m (Rung %.2f)\n",
-                modeLabel, TIDE_UPDATE_MINUTES, moveDurationSeconds, targetTimeBuffer, nextHeight, nextFractionalRung);
+  Serial.printf("\n[NORMAL MODE - %s] +%lu min | Target at %s | %.3f m (Rung %.2f)\n",
+                modeLabel, TIDE_UPDATE_MINUTES, targetTimeBuffer, nextHeight, nextFractionalRung);
   Serial.printf("Position : %ld steps | Target (ref) : %ld steps | Command : %ld steps | Speed : %.4f steps/sec\n",
                 currentPosition, targetStepsUpScale, commandedTargetSteps, moveSpeed);
 
