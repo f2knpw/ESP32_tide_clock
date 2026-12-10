@@ -60,7 +60,7 @@ ESP32 firmware that drives two stepper motors and two LEDs to reflect tide water
 - **TLS verification:** `secureClient.setInsecure()` disables SSL certificate validation for `https://api-maree.fr`.
 
 
-  # Changing Tide Stations (France, United States & Worldwide)
+# Changing Tide Stations (France, United States & Worldwide)
 
 This guide explains how to change the active tide station in `ESP32_tideClock.ino` across all three supported providers:
 
@@ -86,7 +86,7 @@ Set `activeTideProvider` according to your target source:
 
 * **France:** `TideProvider activeTideProvider = TIDE_PROVIDER_FR_API_MAREE;`
 * **United States:** `TIDE_PROVIDER_US_NOAA`
-* **Worldwide / China:** `TIDE_PROVIDER_OPENWATERS`
+* **Worldwide:** `TIDE_PROVIDER_OPENWATERS`
 
 ## 2. Configure the Station Identifier or Coordinates
 
