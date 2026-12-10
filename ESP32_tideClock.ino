@@ -47,10 +47,30 @@ unsigned long lastLedToggle = 0;
 const unsigned long WIFI_CHECK_INTERVAL_MS = 30000UL;
 unsigned long lastWifiCheck = 0;
 
-// --- API Maree ---
+// --- Tide API Providers (FR api-maree.fr + US NOAA CO-OPS + World Open Waters) ---
+enum TideProvider {
+  TIDE_PROVIDER_FR_API_MAREE,
+  TIDE_PROVIDER_US_NOAA,
+  TIDE_PROVIDER_OPENWATERS
+};
+
+TideProvider activeTideProvider = TIDE_PROVIDER_FR_API_MAREE;
+
+// Config FR (api-maree.fr)
 const char* apiKey = "0ae_YOUR_API_KEY_aaf"; //https://api-maree.fr/ --> for French Atlantic tides
 const char* siteId = "boucau-bayonne-biarritz";
+const char* frTzParam = "Europe/Paris";
 //attibution : Données de marée fournies par api-maree.fr sous licence CC BY, calculées à partir de composantes harmoniques Ifremer / PREVIMER, elles-mêmes sous licence CC BY.
+
+// Config US (NOAA CO-OPS station ID, ex. "8518750" = The Battery NY, "9414290" = San Francisco)
+const char* noaaStationId = "8518750";
+const char* noaaDatum = "MLLW";
+const char* noaaTzParam = "lst_ldt";
+
+// Config World (Open Waters api.openwaters.io by coordinates, ex. Shanghai = 31.2304, 121.4737)
+const char* openWatersLat = "31.2304";
+const char* openWatersLon = "121.4737";
+
 const unsigned long API_RETRY_INTERVAL_MS = 10UL * 60UL * 1000UL; // retry every 10 min on failure
 unsigned long lastApiAttempt = 0;
 
@@ -81,7 +101,7 @@ const uint32_t CALIB_SPEED            = 8000; // 1 rung needs 3300 steps/s speed
 const uint32_t MOTOR_ACCEL            = 3000;
 const unsigned long TIDE_UPDATE_MINUTES = 4UL; // update interval (minutes)
 const float UPDATE_PERCENT            = 75.0f; // % of this interval to fill (needed to compute speed)
-const float DRAIN_STEP_FACTOR         = 0.55f ; //factor to multiply steps when draining (to balance difference between filling and draiing)
+const float DRAIN_STEP_FACTOR         = 0.4f ; //factor to multiply steps when draining (to balance difference between filling and draiing)
 bool isDraining = false;
 
 bool HIGH_COEFF = true; // true = tide is always at coeff 120 (low tide -> rung 0, high tide -> maxTargetRungCoef120)
@@ -169,6 +189,14 @@ bool restorePositionsFromRTC();
 bool applyTheoreticalPositionFromNow();
 bool waitForNtp(unsigned long timeoutMs);
 bool refreshTideData();
+void resetDailyExtremaBuffer();
+bool parseHourMinuteFromText(const String& dtStr, int& outHour, int& outMinute);
+bool getFrMareeExtremaAndComputeScale(const struct tm& day);
+bool getFrMareeWaterLevels(const struct tm& day);
+bool getNoaaExtremaAndComputeScale(const struct tm& day);
+bool getNoaaWaterLevels(const struct tm& day);
+bool getOpenWatersExtremaAndComputeScale(const struct tm& day);
+bool getOpenWatersWaterLevels(const struct tm& day);
 bool getTideExtremaAndComputeScale(const struct tm& day);
 bool getWaterLevels(const struct tm& day);
 bool httpGetJson(const String& url, JsonDocument& doc);
@@ -392,8 +420,15 @@ void setup() {
 
   secureClient.setInsecure();
 
-  // NTP time (including summer/winter time)
-  configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
+  // NTP time aligned with active provider's response timezone
+  if (activeTideProvider == TIDE_PROVIDER_OPENWATERS) {
+    configTzTime("UTC0", "pool.ntp.org", "time.nist.gov");
+  } else if (activeTideProvider == TIDE_PROVIDER_US_NOAA) {
+    configTzTime("EST5EDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.nist.gov");
+  } else {
+    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
+  }
+
   if (waitForNtp(10000)) {
     refreshTideData();
   }
@@ -501,7 +536,7 @@ void handleTideSchedule() {
   // New day (or data never fetched): refresh, with retry interval on failure
   if (timeInfo.tm_mday != lastFetchedDay) {
     if (lastApiAttempt == 0 || millis() - lastApiAttempt >= API_RETRY_INTERVAL_MS) {
-      Serial.println("\n[NTP] New day / missing data : Api maree --> update tides.");
+      Serial.println("\n[NTP] New day / missing data : tide API --> update tides.");
       if (refreshTideData()) {
         lastUpdateMinutesKey = 0xFFFFFFFFUL; // force an update with the new data
         if (!isSynced && pendingTheoreticalInit) {
@@ -737,8 +772,8 @@ void updateCurrentTideLevel() {
   }
 
   float moveSpeed = fabsf(static_cast<float>(totalMoveDeltaSteps) / moveDurationSeconds);
-  if (moveSpeed < 100.0f) {
-    moveSpeed = 100.0f;
+  if (moveSpeed < 10.0f) {
+    moveSpeed = 10.0f;
   }
   if (moveSpeed > ABSOLUTE_MAX_SPEED) {
     moveSpeed = ABSOLUTE_MAX_SPEED;
@@ -776,8 +811,8 @@ void setDualPumpsSpeed(uint32_t speed) {
   if (speed > ABSOLUTE_MAX_SPEED) {
     speed = ABSOLUTE_MAX_SPEED;
   }
-  if (speed < 100) {
-    speed = 100;
+  if (speed < 10) {
+    speed = 10;
   }
 
   if (stepper1) {
@@ -1182,7 +1217,10 @@ bool refreshTideData() {
 
   bool okScale = getTideExtremaAndComputeScale(today);
   delay(1000);
-  bool okLevels = okScale && getWaterLevels(today);
+  bool okLevels = false;
+  if (okScale) {
+    okLevels = getWaterLevels(today);
+  }
 
   if (okScale && okLevels) {
     lastFetchedDay = today.tm_mday;
@@ -1206,7 +1244,7 @@ bool httpGetJson(const String& url, JsonDocument& doc) {
     bool ok = false;
 
     if (http.begin(secureClient, url)) {
-      http.setUserAgent("ESP32-TideClock");
+      http.setUserAgent("ESP32-TideClock/1.0");
       int httpCode = http.GET();
 
       if (httpCode == HTTP_CODE_OK) {
@@ -1231,7 +1269,461 @@ bool httpGetJson(const String& url, JsonDocument& doc) {
   return false;
 }
 
-bool getTideExtremaAndComputeScale(const struct tm& day) {
+void resetDailyExtremaBuffer() {
+  for (int i = 0; i < MAX_DAILY_EXTREMA; i = i + 1) {
+    dailyExtrema[i].valid = false;
+    dailyExtrema[i].isHigh = false;
+    dailyExtrema[i].hour = -1;
+    dailyExtrema[i].minute = -1;
+    dailyExtrema[i].height = 0.0f;
+  }
+  dailyExtremaCount = 0;
+  dailyExtremaValid = false;
+}
+
+bool parseHourMinuteFromText(const String& dtStr, int& outHour, int& outMinute) {
+  outHour = -1;
+  outMinute = -1;
+
+  int sepIndex = dtStr.indexOf('T');
+  if (sepIndex < 0) {
+    sepIndex = dtStr.indexOf(' ');
+  }
+
+  if (sepIndex >= 0 && static_cast<int>(dtStr.length()) >= sepIndex + 6) {
+    outHour = dtStr.substring(sepIndex + 1, sepIndex + 3).toInt();
+    outMinute = dtStr.substring(sepIndex + 4, sepIndex + 6).toInt();
+    if (outHour >= 0 && outHour <= 23 && outMinute >= 0 && outMinute <= 59) {
+      return true;
+    }
+    return false;
+  }
+
+  if (dtStr.indexOf(':') >= 2 && static_cast<int>(dtStr.length()) >= 5) {
+    outHour = dtStr.substring(0, 2).toInt();
+    outMinute = dtStr.substring(3, 5).toInt();
+    if (outHour >= 0 && outHour <= 23 && outMinute >= 0 && outMinute <= 59) {
+      return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+bool getOpenWatersExtremaAndComputeScale(const struct tm& day) {
+  char dateStr[11];
+  strftime(dateStr, sizeof(dateStr), "%Y-%m-%d", &day);
+
+  struct tm tomorrowInfo = day;
+  tomorrowInfo.tm_mday = tomorrowInfo.tm_mday + 1;
+  tomorrowInfo.tm_isdst = -1;
+  mktime(&tomorrowInfo);
+
+  char tomorrowStr[11];
+  strftime(tomorrowStr, sizeof(tomorrowStr), "%Y-%m-%d", &tomorrowInfo);
+
+  String url = "https://api.openwaters.io/tides/extremes?";
+  url = url + "latitude=" + String(openWatersLat);
+  url = url + "&longitude=" + String(openWatersLon);
+  url = url + "&start=" + String(dateStr) + "T00:00:00Z";
+  url = url + "&end=" + String(tomorrowStr) + "T00:00:00Z";
+  Serial.println(url);
+
+  JsonDocument doc;
+  if (!httpGetJson(url, doc)) {
+    return false;
+  }
+
+  JsonArray items = doc["extremes"].as<JsonArray>();
+  if (items.isNull() || items.size() == 0) {
+    Serial.println("[OPENWATERS] Empty or missing extremes array.");
+    return false;
+  }
+
+  resetDailyExtremaBuffer();
+
+  float lowestTideHeight = 999.0f;
+  float highestTideHeight = -999.0f;
+  const int nominalCoef = 100;
+
+  for (JsonObject item : items) {
+    if (!item["level"].is<float>() && !item["level"].is<int>()) {
+      continue;
+    }
+    float h = item["level"].as<float>();
+    if (h < lowestTideHeight) {
+      lowestTideHeight = h;
+    }
+    if (h > highestTideHeight) {
+      highestTideHeight = h;
+    }
+
+    if (dailyExtremaCount < MAX_DAILY_EXTREMA) {
+      int parsedHour = -1;
+      int parsedMinute = -1;
+      String dtStr = "";
+      if (item["time"].is<const char*>()) {
+        dtStr = String(item["time"].as<const char*>());
+      }
+      parseHourMinuteFromText(dtStr, parsedHour, parsedMinute);
+
+      bool highFlag = false;
+      if (item["high"].is<bool>()) {
+        highFlag = item["high"].as<bool>();
+      }
+
+      dailyExtrema[dailyExtremaCount].valid = true;
+      dailyExtrema[dailyExtremaCount].isHigh = highFlag;
+      dailyExtrema[dailyExtremaCount].hour = parsedHour;
+      dailyExtrema[dailyExtremaCount].minute = parsedMinute;
+      dailyExtrema[dailyExtremaCount].height = h;
+      dailyExtremaCount = dailyExtremaCount + 1;
+    }
+  }
+
+  if (dailyExtremaCount == 0 || highestTideHeight <= lowestTideHeight) {
+    return false;
+  }
+
+  dailyLowTideHeight = lowestTideHeight;
+  dailyHighTideHeight = highestTideHeight;
+
+  bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, nominalCoef);
+  if (scaleOk) {
+    dailyExtremaValid = true;
+  }
+  return scaleOk;
+}
+
+bool getOpenWatersWaterLevels(const struct tm& day) {
+  char todayStr[11];
+  strftime(todayStr, sizeof(todayStr), "%Y-%m-%d", &day);
+
+  struct tm tomorrowInfo = day;
+  tomorrowInfo.tm_mday = tomorrowInfo.tm_mday + 1;
+  tomorrowInfo.tm_isdst = -1;
+  mktime(&tomorrowInfo);
+
+  char tomorrowStr[11];
+  strftime(tomorrowStr, sizeof(tomorrowStr), "%Y-%m-%d", &tomorrowInfo);
+
+  String url = "https://api.openwaters.io/tides/timeline?";
+  url = url + "latitude=" + String(openWatersLat);
+  url = url + "&longitude=" + String(openWatersLon);
+  url = url + "&start=" + String(todayStr) + "T00:00:00Z";
+  url = url + "&end=" + String(tomorrowStr) + "T00:00:00Z";
+  url = url + "&interval=60";
+  Serial.println(url);
+
+  JsonDocument doc;
+  if (!httpGetJson(url, doc)) {
+    return false;
+  }
+
+  JsonArray items = doc["timeline"].as<JsonArray>();
+  if (items.isNull()) {
+    items = doc["data"].as<JsonArray>();
+  }
+  if (items.isNull()) {
+    return false;
+  }
+
+  float levels[LEVEL_SLOTS];
+  bool filled[LEVEL_SLOTS];
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    levels[i] = 0.0f;
+    filled[i] = false;
+  }
+
+  for (JsonObject item : items) {
+    if (!item["level"].is<float>() && !item["level"].is<int>()) {
+      continue;
+    }
+    if (!item["time"].is<const char*>()) {
+      continue;
+    }
+
+    float h = item["level"].as<float>();
+    String dtStr = String(item["time"].as<const char*>());
+    if (static_cast<int>(dtStr.length()) < 13) {
+      continue;
+    }
+
+    String datePart = dtStr.substring(0, 10);
+    int hour = dtStr.substring(11, 13).toInt();
+    if (hour < 0 || hour > 23) {
+      continue;
+    }
+
+    int idx = -1;
+    if (datePart == String(todayStr)) {
+      idx = hour;
+    } else if (hour == 0) {
+      idx = 24;
+    } else {
+      continue;
+    }
+
+    if (filled[idx]) {
+      continue;
+    }
+
+    levels[idx] = h;
+    filled[idx] = true;
+  }
+
+  int count = 0;
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    if (filled[i]) {
+      count = count + 1;
+    }
+  }
+  if (count < 20) {
+    Serial.printf("[OPENWATERS] Not enough water levels received (%d/%d).\n", count, LEVEL_SLOTS);
+    return false;
+  }
+
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    if (filled[i]) {
+      continue;
+    }
+    int p = i - 1;
+    while (p >= 0 && !filled[p]) {
+      p = p - 1;
+    }
+    int n = i + 1;
+    while (n < LEVEL_SLOTS && !filled[n]) {
+      n = n + 1;
+    }
+    if (p >= 0 && n < LEVEL_SLOTS) {
+      levels[i] = levels[p] + (levels[n] - levels[p]) * static_cast<float>(i - p) / static_cast<float>(n - p);
+    } else if (p >= 0) {
+      levels[i] = levels[p];
+    } else {
+      levels[i] = levels[n];
+    }
+  }
+
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    hourlyWaterLevels[i] = levels[i];
+    const char* suffix = "";
+    if (i == 24) {
+      suffix = " (J+1)";
+    }
+    Serial.printf("Slot %02d%s | Height : %.3f m --> Rung Index: %.2f\n",
+                  i % 24, suffix, levels[i], convertHeightToRungIndex(levels[i]));
+  }
+
+  hourlyLevelsValid = true;
+  Serial.println("[OPENWATERS] Today's tide time table recorded successfully");
+  return true;
+}
+
+bool getNoaaExtremaAndComputeScale(const struct tm& day) {
+  char ymdStr[9];
+  strftime(ymdStr, sizeof(ymdStr), "%Y%m%d", &day);
+
+  String url = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?";
+  url = url + "station=" + String(noaaStationId);
+  url = url + "&begin_date=" + String(ymdStr);
+  url = url + "&end_date=" + String(ymdStr);
+  url = url + "&product=predictions&interval=hilo";
+  url = url + "&datum=" + String(noaaDatum);
+  url = url + "&units=metric&time_zone=" + String(noaaTzParam) + "&format=json";
+  Serial.println(url);
+
+  JsonDocument doc;
+  if (!httpGetJson(url, doc)) {
+    return false;
+  }
+
+  JsonArray predArray = doc["predictions"].as<JsonArray>();
+  if (predArray.isNull() || predArray.size() == 0) {
+    Serial.println("[NOAA] Empty or missing predictions array.");
+    return false;
+  }
+
+  resetDailyExtremaBuffer();
+
+  float lowestTideHeight = 999.0f;
+  float highestTideHeight = -999.0f;
+  const int nominalNoaaCoef = 100;
+
+  for (JsonObject item : predArray) {
+    if (!item["v"].is<const char*>()) {
+      continue;
+    }
+    float h = String(item["v"].as<const char*>()).toFloat();
+    if (h < lowestTideHeight) {
+      lowestTideHeight = h;
+    }
+    if (h > highestTideHeight) {
+      highestTideHeight = h;
+    }
+
+    if (dailyExtremaCount < MAX_DAILY_EXTREMA) {
+      int parsedHour = -1;
+      int parsedMinute = -1;
+      String tStr = "";
+      if (item["t"].is<const char*>()) {
+        tStr = String(item["t"].as<const char*>());
+      }
+      parseHourMinuteFromText(tStr, parsedHour, parsedMinute);
+
+      bool highFlag = false;
+      if (item["type"].is<const char*>()) {
+        String typeStr = String(item["type"].as<const char*>());
+        typeStr.toUpperCase();
+        if (typeStr == "H" || typeStr == "HH") {
+          highFlag = true;
+        }
+      }
+
+      dailyExtrema[dailyExtremaCount].valid = true;
+      dailyExtrema[dailyExtremaCount].isHigh = highFlag;
+      dailyExtrema[dailyExtremaCount].hour = parsedHour;
+      dailyExtrema[dailyExtremaCount].minute = parsedMinute;
+      dailyExtrema[dailyExtremaCount].height = h;
+      dailyExtremaCount = dailyExtremaCount + 1;
+    }
+  }
+
+  if (dailyExtremaCount == 0 || highestTideHeight <= lowestTideHeight) {
+    return false;
+  }
+
+  dailyLowTideHeight = lowestTideHeight;
+  dailyHighTideHeight = highestTideHeight;
+
+  bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, nominalNoaaCoef);
+  if (scaleOk) {
+    dailyExtremaValid = true;
+  }
+  return scaleOk;
+}
+
+bool getNoaaWaterLevels(const struct tm& day) {
+  char todayIso[11];
+  strftime(todayIso, sizeof(todayIso), "%Y-%m-%d", &day);
+
+  char beginYmd[9];
+  strftime(beginYmd, sizeof(beginYmd), "%Y%m%d", &day);
+
+  struct tm tomorrowInfo = day;
+  tomorrowInfo.tm_mday = tomorrowInfo.tm_mday + 1;
+  tomorrowInfo.tm_isdst = -1;
+  mktime(&tomorrowInfo);
+
+  char endYmd[9];
+  strftime(endYmd, sizeof(endYmd), "%Y%m%d", &tomorrowInfo);
+
+  String url = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?";
+  url = url + "station=" + String(noaaStationId);
+  url = url + "&begin_date=" + String(beginYmd);
+  url = url + "&end_date=" + String(endYmd);
+  url = url + "&product=predictions&interval=60";
+  url = url + "&datum=" + String(noaaDatum);
+  url = url + "&units=metric&time_zone=" + String(noaaTzParam) + "&format=json";
+  Serial.println(url);
+
+  JsonDocument doc;
+  if (!httpGetJson(url, doc)) {
+    return false;
+  }
+
+  JsonArray predArray = doc["predictions"].as<JsonArray>();
+  if (predArray.isNull()) {
+    return false;
+  }
+
+  float levels[LEVEL_SLOTS];
+  bool filled[LEVEL_SLOTS];
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    levels[i] = 0.0f;
+    filled[i] = false;
+  }
+
+  for (JsonObject item : predArray) {
+    if (!item["t"].is<const char*>() || !item["v"].is<const char*>()) {
+      continue;
+    }
+    String dtStr = String(item["t"].as<const char*>());
+    if (static_cast<int>(dtStr.length()) < 13) {
+      continue;
+    }
+
+    String datePart = dtStr.substring(0, 10);
+    int hour = dtStr.substring(11, 13).toInt();
+    if (hour < 0 || hour > 23) {
+      continue;
+    }
+
+    int idx = -1;
+    if (datePart == String(todayIso)) {
+      idx = hour;
+    } else if (hour == 0) {
+      idx = 24;
+    } else {
+      continue;
+    }
+
+    if (filled[idx]) {
+      continue;
+    }
+
+    levels[idx] = String(item["v"].as<const char*>()).toFloat();
+    filled[idx] = true;
+  }
+
+  int count = 0;
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    if (filled[i]) {
+      count = count + 1;
+    }
+  }
+  if (count < 20) {
+    Serial.printf("[NOAA] Not enough water levels received (%d/%d).\n", count, LEVEL_SLOTS);
+    return false;
+  }
+
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    if (filled[i]) {
+      continue;
+    }
+    int p = i - 1;
+    while (p >= 0 && !filled[p]) {
+      p = p - 1;
+    }
+    int n = i + 1;
+    while (n < LEVEL_SLOTS && !filled[n]) {
+      n = n + 1;
+    }
+    if (p >= 0 && n < LEVEL_SLOTS) {
+      levels[i] = levels[p] + (levels[n] - levels[p]) * static_cast<float>(i - p) / static_cast<float>(n - p);
+    } else if (p >= 0) {
+      levels[i] = levels[p];
+    } else {
+      levels[i] = levels[n];
+    }
+  }
+
+  for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
+    hourlyWaterLevels[i] = levels[i];
+    const char* suffix = "";
+    if (i == 24) {
+      suffix = " (J+1)";
+    }
+    Serial.printf("Slot %02d%s | Height : %.3f m --> Rung Index: %.2f\n",
+                  i % 24, suffix, levels[i], convertHeightToRungIndex(levels[i]));
+  }
+
+  hourlyLevelsValid = true;
+  Serial.println("[NOAA] Today's tide time table recorded successfully");
+  return true;
+}
+
+bool getFrMareeExtremaAndComputeScale(const struct tm& day) {
   char dateStr[11];
   strftime(dateStr, sizeof(dateStr), "%Y-%m-%d", &day);
 
@@ -1239,7 +1731,7 @@ bool getTideExtremaAndComputeScale(const struct tm& day) {
   baseUrl = baseUrl + "site=" + String(siteId);
   baseUrl = baseUrl + "&from=" + String(dateStr);
   baseUrl = baseUrl + "&to=" + String(dateStr);
-  baseUrl = baseUrl + "&tz=Europe/Paris";
+  baseUrl = baseUrl + "&tz=" + String(frTzParam);
   Serial.println(baseUrl + "&key=***");
 
   JsonDocument doc;
@@ -1257,15 +1749,7 @@ bool getTideExtremaAndComputeScale(const struct tm& day) {
     return false;
   }
 
-  for (int i = 0; i < MAX_DAILY_EXTREMA; i = i + 1) {
-    dailyExtrema[i].valid = false;
-    dailyExtrema[i].isHigh = false;
-    dailyExtrema[i].hour = -1;
-    dailyExtrema[i].minute = -1;
-    dailyExtrema[i].height = 0.0f;
-  }
-  dailyExtremaCount = 0;
-  dailyExtremaValid = false;
+  resetDailyExtremaBuffer();
 
   float lowestTideHeight = 99.0f;
   float highestTideHeight = -99.0f;
@@ -1300,15 +1784,7 @@ bool getTideExtremaAndComputeScale(const struct tm& day) {
       } else if (item["time"].is<const char*>()) {
         dtStr = item["time"].as<String>();
       }
-
-      int tIndex = dtStr.indexOf('T');
-      if (tIndex >= 0 && static_cast<int>(dtStr.length()) >= tIndex + 6) {
-        parsedHour = dtStr.substring(tIndex + 1, tIndex + 3).toInt();
-        parsedMinute = dtStr.substring(tIndex + 4, tIndex + 6).toInt();
-      } else if (dtStr.indexOf(':') >= 2 && static_cast<int>(dtStr.length()) >= 5) {
-        parsedHour = dtStr.substring(0, 2).toInt();
-        parsedMinute = dtStr.substring(3, 5).toInt();
-      }
+      parseHourMinuteFromText(dtStr, parsedHour, parsedMinute);
 
       bool highFlag = false;
       if (item["type"].is<const char*>()) {
@@ -1338,7 +1814,7 @@ bool getTideExtremaAndComputeScale(const struct tm& day) {
   return scaleOk;
 }
 
-bool getWaterLevels(const struct tm& day) {
+bool getFrMareeWaterLevels(const struct tm& day) {
   char todayStr[11];
   strftime(todayStr, sizeof(todayStr), "%Y-%m-%d", &day);
 
@@ -1358,7 +1834,7 @@ bool getWaterLevels(const struct tm& day) {
   baseUrl = baseUrl + "&from=" + String(dateFrom);
   baseUrl = baseUrl + "&to=" + String(dateTo);
   baseUrl = baseUrl + "&step=60";
-  baseUrl = baseUrl + "&tz=Europe/Paris";
+  baseUrl = baseUrl + "&tz=" + String(frTzParam);
   Serial.println(baseUrl + "&key=***");
 
   JsonDocument doc;
@@ -1465,6 +1941,26 @@ bool getWaterLevels(const struct tm& day) {
   return true;
 }
 
+bool getTideExtremaAndComputeScale(const struct tm& day) {
+  if (activeTideProvider == TIDE_PROVIDER_US_NOAA) {
+    return getNoaaExtremaAndComputeScale(day);
+  }
+  if (activeTideProvider == TIDE_PROVIDER_OPENWATERS) {
+    return getOpenWatersExtremaAndComputeScale(day);
+  }
+  return getFrMareeExtremaAndComputeScale(day);
+}
+
+bool getWaterLevels(const struct tm& day) {
+  if (activeTideProvider == TIDE_PROVIDER_US_NOAA) {
+    return getNoaaWaterLevels(day);
+  }
+  if (activeTideProvider == TIDE_PROVIDER_OPENWATERS) {
+    return getOpenWatersWaterLevels(day);
+  }
+  return getFrMareeWaterLevels(day);
+}
+
 void printLocalTime() {
   struct tm timeInfo;
   if (!getLocalTime(&timeInfo, 0)) {
@@ -1559,12 +2055,6 @@ void setFractionalRungPosition(float targetRung) {
 
   Serial.println("==========================================");
   Serial.printf("[SYSTEM] Position manually set to rung %.2f -> Target steps : %ld (isSynced = true)\n", targetRung, targetSteps);
- /* Serial.println("[LOG] Values for each rung :");
-  for (int i = 1; i <= TOTAL_RUNGS; i = i + 1) {
-    long absSteps = convertRungToAbsoluteSteps(i, false);
-    Serial.printf("  - Rung %2d : relatif = %5ld steps | absolute = %6ld steps\n",
-                  i, rungRelativeSteps[i - 1], absSteps);
-  }*/
   Serial.println("==========================================");
 
   if (currentState == STATE_NORMAL) {
