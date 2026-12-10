@@ -66,7 +66,7 @@ This guide explains how to change the active tide station in `ESP32_tideClock.in
 
 * **France (`api-maree.fr`):** French coastal stations with real tide coefficients.
 * **United States (`NOAA CO-OPS`):** US coastal stations by 7-digit station ID.
-* **Worldwide / China (`Open Waters`):** Global harmonic stations by GPS coordinates (including China, where no public open national API is available).
+* **Worldwide (`Open Waters`):** Global harmonic stations by GPS coordinates (including countries, where no public open national API is available).
 
 ## 1. Select the Tide Provider
 
