@@ -57,7 +57,7 @@ ESP32 firmware that drives two stepper motors and two LEDs to reflect tide water
 - **Persistence:**
   - `24`-rung calibration (`rung_1` to `rung_24`) stored in Flash via `Preferences` (default value: `5142857` steps/rung when unset).
 - **Networking and resilience:** Triggers `ESP.restart()` if Wi-Fi is disconnected during a `30`-second check (`WIFI_CHECK_INTERVAL_MS`), and retries failed API refreshes every `10` minutes.
-- **TLS verification:** `secureClient.setInsecure()` disables SSL certificate validation for `https://api-maree.fr`.
+
 
 
 # Changing Tide Stations (France, United States & Worldwide)
