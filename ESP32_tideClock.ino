@@ -101,11 +101,15 @@ const uint32_t CALIB_SPEED            = 8000; // 1 rung needs 3300 steps/s speed
 const uint32_t MOTOR_ACCEL            = 3000;
 const unsigned long TIDE_UPDATE_MINUTES = 4UL; // update interval (minutes)
 const float UPDATE_PERCENT            = 75.0f; // % of this interval to fill (needed to compute speed)
-const float DRAIN_STEP_FACTOR         = 0.4f ; //factor to multiply steps when draining (to balance difference between filling and draiing)
+const float DRAIN_STEP_FACTOR         = 0.3f ; //factor to multiply steps when draining (to balance difference between filling and draiing)
 bool isDraining = false;
 
 bool HIGH_COEFF = true; // true = tide is always at coeff 120 (low tide -> rung 0, high tide -> maxTargetRungCoef120)
                         // false = tide is proportionnal to current tide coefficient
+
+// Facteur de lissage de l'échelle au changement de jour (0.0 = pas de saut, 1.0 = remplacement immédiat)
+const float DAILY_SCALE_BLEND_ALPHA = 0.25f;
+bool hasPreviousDayScale = false;
 
 // --- state machine and Calibration ---
 enum SystemState {
@@ -145,8 +149,8 @@ unsigned long lastUpdateMinutesKey = 0xFFFFFFFFUL;
 Preferences preferences;
 WiFiClientSecure secureClient;
 
-// Tide time table: index 0..23 = today 00h..23h, index 24 = tomorrow 00h
-const int LEVEL_SLOTS = 25;
+// Tide time table: index 0..23 = today 00h..23h, index 24 = tomorrow 00h, index 25 = tomorrow 01h
+const int LEVEL_SLOTS = 26;
 float hourlyWaterLevels[LEVEL_SLOTS];
 bool hourlyLevelsValid = false;
 
@@ -191,17 +195,17 @@ bool waitForNtp(unsigned long timeoutMs);
 bool refreshTideData();
 void resetDailyExtremaBuffer();
 bool parseHourMinuteFromText(const String& dtStr, int& outHour, int& outMinute);
-bool getFrMareeExtremaAndComputeScale(const struct tm& day);
+bool getFrMareeExtremaAndComputeScale(const struct tm& day, bool blendWithPrevious);
 bool getFrMareeWaterLevels(const struct tm& day);
-bool getNoaaExtremaAndComputeScale(const struct tm& day);
+bool getNoaaExtremaAndComputeScale(const struct tm& day, bool blendWithPrevious);
 bool getNoaaWaterLevels(const struct tm& day);
-bool getOpenWatersExtremaAndComputeScale(const struct tm& day);
+bool getOpenWatersExtremaAndComputeScale(const struct tm& day, bool blendWithPrevious);
 bool getOpenWatersWaterLevels(const struct tm& day);
-bool getTideExtremaAndComputeScale(const struct tm& day);
+bool getTideExtremaAndComputeScale(const struct tm& day, bool blendWithPrevious);
 bool getWaterLevels(const struct tm& day);
 bool httpGetJson(const String& url, JsonDocument& doc);
 void printLocalTime();
-bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coefficient);
+bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coefficient, bool blendWithPrevious);
 float convertHeightToRungIndex(float height);
 long convertFractionalRungToAbsoluteSteps(float fractionalRung, bool forEmptying);
 long convertRungToAbsoluteSteps(int targetRung, bool forEmptying);
@@ -702,10 +706,11 @@ float getInterpolatedWaterLevelAtMinutes(float totalMinutes) {
     return meanWaterLevelHeight;
   }
 
+  const float maxMinutes = static_cast<float>(LEVEL_SLOTS - 1) * 60.0f;
   if (totalMinutes <= 0.0f) {
     return hourlyWaterLevels[0];
   }
-  if (totalMinutes >= 1440.0f) {
+  if (totalMinutes >= maxMinutes) {
     return hourlyWaterLevels[LEVEL_SLOTS - 1];
   }
 
@@ -1130,7 +1135,7 @@ void loadCalibrationFromFlash() {
 // -------------------------------------------------------------------------
 // Scale
 // -------------------------------------------------------------------------
-bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coefficient) {
+bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coefficient, bool blendWithPrevious) {
   if (coefficient <= 0 || highTideHeight <= lowTideHeight) {
     Serial.println("[SCALE] Invalid data (coef or extrema), scale not updated.");
     return false;
@@ -1145,10 +1150,23 @@ bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coef
     return false;
   }
 
-  meanWaterLevelHeight = newMean;
-  stepHeightPerRung    = newStep;
-  scaleValid           = true;
+  if (blendWithPrevious && hasPreviousDayScale && scaleValid && HIGH_COEFF) {
+    float alpha = DAILY_SCALE_BLEND_ALPHA;
+    dailyLowTideHeight  = dailyLowTideHeight  + alpha * (lowTideHeight  - dailyLowTideHeight);
+    dailyHighTideHeight = dailyHighTideHeight + alpha * (highTideHeight - dailyHighTideHeight);
+    meanWaterLevelHeight = meanWaterLevelHeight + alpha * (newMean - meanWaterLevelHeight);
+    stepHeightPerRung    = stepHeightPerRung    + alpha * (newStep - stepHeightPerRung);
+    Serial.printf("[SCALE] Blended with previous day (alpha=%.2f) -> Low=%.2f m, High=%.2f m\n",
+                  alpha, dailyLowTideHeight, dailyHighTideHeight);
+  } else {
+    dailyLowTideHeight  = lowTideHeight;
+    dailyHighTideHeight = highTideHeight;
+    meanWaterLevelHeight = newMean;
+    stepHeightPerRung    = newStep;
+    hasPreviousDayScale  = true;
+  }
 
+  scaleValid = true;
   maxTargetRungCoef120 = 2 * MEAN_LEVEL_RUNG_INDEX;
 
   Serial.printf("[SCALE] Half tide (rung %f) : %.2f m | height/rung : %.3f m | Low tide Coef 120 (Rung 0) : %.2f m\n",
@@ -1211,11 +1229,12 @@ bool refreshTideData() {
     return false;
   }
 
+  bool isNewDay = (lastFetchedDay != -1 && today.tm_mday != lastFetchedDay);
   if (today.tm_mday != lastFetchedDay) {
     hourlyLevelsValid = false;
   }
 
-  bool okScale = getTideExtremaAndComputeScale(today);
+  bool okScale = getTideExtremaAndComputeScale(today, isNewDay);
   delay(1000);
   bool okLevels = false;
   if (okScale) {
@@ -1311,7 +1330,7 @@ bool parseHourMinuteFromText(const String& dtStr, int& outHour, int& outMinute) 
   return false;
 }
 
-bool getOpenWatersExtremaAndComputeScale(const struct tm& day) {
+bool getOpenWatersExtremaAndComputeScale(const struct tm& day, bool blendWithPrevious) {
   char dateStr[11];
   strftime(dateStr, sizeof(dateStr), "%Y-%m-%d", &day);
 
@@ -1386,10 +1405,7 @@ bool getOpenWatersExtremaAndComputeScale(const struct tm& day) {
     return false;
   }
 
-  dailyLowTideHeight = lowestTideHeight;
-  dailyHighTideHeight = highestTideHeight;
-
-  bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, nominalCoef);
+  bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, nominalCoef, blendWithPrevious);
   if (scaleOk) {
     dailyExtremaValid = true;
   }
@@ -1412,7 +1428,7 @@ bool getOpenWatersWaterLevels(const struct tm& day) {
   url = url + "latitude=" + String(openWatersLat);
   url = url + "&longitude=" + String(openWatersLon);
   url = url + "&start=" + String(todayStr) + "T00:00:00Z";
-  url = url + "&end=" + String(tomorrowStr) + "T00:00:00Z";
+  url = url + "&end=" + String(tomorrowStr) + "T02:00:00Z";
   url = url + "&interval=60";
   Serial.println(url);
 
@@ -1459,8 +1475,8 @@ bool getOpenWatersWaterLevels(const struct tm& day) {
     int idx = -1;
     if (datePart == String(todayStr)) {
       idx = hour;
-    } else if (hour == 0) {
-      idx = 24;
+    } else if (datePart == String(tomorrowStr) && (hour == 0 || hour == 1)) {
+      idx = 24 + hour;
     } else {
       continue;
     }
@@ -1479,7 +1495,7 @@ bool getOpenWatersWaterLevels(const struct tm& day) {
       count = count + 1;
     }
   }
-  if (count < 20) {
+  if (count < 21) {
     Serial.printf("[OPENWATERS] Not enough water levels received (%d/%d).\n", count, LEVEL_SLOTS);
     return false;
   }
@@ -1508,7 +1524,7 @@ bool getOpenWatersWaterLevels(const struct tm& day) {
   for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
     hourlyWaterLevels[i] = levels[i];
     const char* suffix = "";
-    if (i == 24) {
+    if (i == 24 || i == 25) {
       suffix = " (J+1)";
     }
     Serial.printf("Slot %02d%s | Height : %.3f m --> Rung Index: %.2f\n",
@@ -1520,7 +1536,7 @@ bool getOpenWatersWaterLevels(const struct tm& day) {
   return true;
 }
 
-bool getNoaaExtremaAndComputeScale(const struct tm& day) {
+bool getNoaaExtremaAndComputeScale(const struct tm& day, bool blendWithPrevious) {
   char ymdStr[9];
   strftime(ymdStr, sizeof(ymdStr), "%Y%m%d", &day);
 
@@ -1593,10 +1609,7 @@ bool getNoaaExtremaAndComputeScale(const struct tm& day) {
     return false;
   }
 
-  dailyLowTideHeight = lowestTideHeight;
-  dailyHighTideHeight = highestTideHeight;
-
-  bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, nominalNoaaCoef);
+  bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, nominalNoaaCoef, blendWithPrevious);
   if (scaleOk) {
     dailyExtremaValid = true;
   }
@@ -1614,6 +1627,9 @@ bool getNoaaWaterLevels(const struct tm& day) {
   tomorrowInfo.tm_mday = tomorrowInfo.tm_mday + 1;
   tomorrowInfo.tm_isdst = -1;
   mktime(&tomorrowInfo);
+
+  char tomorrowIso[11];
+  strftime(tomorrowIso, sizeof(tomorrowIso), "%Y-%m-%d", &tomorrowInfo);
 
   char endYmd[9];
   strftime(endYmd, sizeof(endYmd), "%Y%m%d", &tomorrowInfo);
@@ -1662,8 +1678,8 @@ bool getNoaaWaterLevels(const struct tm& day) {
     int idx = -1;
     if (datePart == String(todayIso)) {
       idx = hour;
-    } else if (hour == 0) {
-      idx = 24;
+    } else if (datePart == String(tomorrowIso) && (hour == 0 || hour == 1)) {
+      idx = 24 + hour;
     } else {
       continue;
     }
@@ -1682,7 +1698,7 @@ bool getNoaaWaterLevels(const struct tm& day) {
       count = count + 1;
     }
   }
-  if (count < 20) {
+  if (count < 21) {
     Serial.printf("[NOAA] Not enough water levels received (%d/%d).\n", count, LEVEL_SLOTS);
     return false;
   }
@@ -1711,7 +1727,7 @@ bool getNoaaWaterLevels(const struct tm& day) {
   for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
     hourlyWaterLevels[i] = levels[i];
     const char* suffix = "";
-    if (i == 24) {
+    if (i == 24 || i == 25) {
       suffix = " (J+1)";
     }
     Serial.printf("Slot %02d%s | Height : %.3f m --> Rung Index: %.2f\n",
@@ -1723,7 +1739,7 @@ bool getNoaaWaterLevels(const struct tm& day) {
   return true;
 }
 
-bool getFrMareeExtremaAndComputeScale(const struct tm& day) {
+bool getFrMareeExtremaAndComputeScale(const struct tm& day, bool blendWithPrevious) {
   char dateStr[11];
   strftime(dateStr, sizeof(dateStr), "%Y-%m-%d", &day);
 
@@ -1804,10 +1820,7 @@ bool getFrMareeExtremaAndComputeScale(const struct tm& day) {
     }
   }
 
-  dailyLowTideHeight = lowestTideHeight;
-  dailyHighTideHeight = highestTideHeight;
-
-  bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, currentCoefficient);
+  bool scaleOk = calculateScaleFromTides(highestTideHeight, lowestTideHeight, currentCoefficient, blendWithPrevious);
   if (scaleOk && dailyExtremaCount > 0) {
     dailyExtremaValid = true;
   }
@@ -1826,8 +1839,11 @@ bool getFrMareeWaterLevels(const struct tm& day) {
   tomorrowInfo.tm_isdst = -1;
   mktime(&tomorrowInfo);
 
+  char tomorrowStr[11];
+  strftime(tomorrowStr, sizeof(tomorrowStr), "%Y-%m-%d", &tomorrowInfo);
+
   char dateTo[17];
-  strftime(dateTo, sizeof(dateTo), "%Y-%m-%dT00:00", &tomorrowInfo);
+  strftime(dateTo, sizeof(dateTo), "%Y-%m-%dT01:00", &tomorrowInfo);
 
   String baseUrl = "https://api-maree.fr/water-levels?";
   baseUrl = baseUrl + "site=" + String(siteId);
@@ -1879,8 +1895,8 @@ bool getFrMareeWaterLevels(const struct tm& day) {
     int idx;
     if (datePart == todayStr) {
       idx = hour;
-    } else if (hour == 0) {
-      idx = 24;
+    } else if (datePart == tomorrowStr && (hour == 0 || hour == 1)) {
+      idx = 24 + hour;
     } else {
       continue;
     }
@@ -1899,7 +1915,7 @@ bool getFrMareeWaterLevels(const struct tm& day) {
       count = count + 1;
     }
   }
-  if (count < 20) {
+  if (count < 21) {
     Serial.printf("[API] Not enough water levels received (%d/%d).\n", count, LEVEL_SLOTS);
     return false;
   }
@@ -1929,7 +1945,7 @@ bool getFrMareeWaterLevels(const struct tm& day) {
   for (int i = 0; i < LEVEL_SLOTS; i = i + 1) {
     hourlyWaterLevels[i] = levels[i];
     const char* suffix = "";
-    if (i == 24) {
+    if (i == 24 || i == 25) {
       suffix = " (J+1)";
     }
     Serial.printf("Slot %02d%s | Height : %.3f m --> Rung Index: %.2f\n",
@@ -1941,14 +1957,14 @@ bool getFrMareeWaterLevels(const struct tm& day) {
   return true;
 }
 
-bool getTideExtremaAndComputeScale(const struct tm& day) {
+bool getTideExtremaAndComputeScale(const struct tm& day, bool blendWithPrevious) {
   if (activeTideProvider == TIDE_PROVIDER_US_NOAA) {
-    return getNoaaExtremaAndComputeScale(day);
+    return getNoaaExtremaAndComputeScale(day, blendWithPrevious);
   }
   if (activeTideProvider == TIDE_PROVIDER_OPENWATERS) {
-    return getOpenWatersExtremaAndComputeScale(day);
+    return getOpenWatersExtremaAndComputeScale(day, blendWithPrevious);
   }
-  return getFrMareeExtremaAndComputeScale(day);
+  return getFrMareeExtremaAndComputeScale(day, blendWithPrevious);
 }
 
 bool getWaterLevels(const struct tm& day) {
