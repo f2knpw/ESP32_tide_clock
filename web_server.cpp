@@ -304,7 +304,7 @@ void handleStatus() {
     }
   } else if (tideValid) {
     float nowMinutesFloat = static_cast<float>(nowMinutesInt) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
-    float futureHeight = getInterpolatedWaterLevelAtMinutes(nowMinutesFloat + 10.0f);
+    float futureHeight = getInterpolatedWaterLevelAtMinutes(nowMinutesFloat + static_cast<float>(TIDE_UPDATE_MINUTES));
     if (futureHeight > tideLevelMeters + 0.001f) {
       tideTrendStr = "UP";
     } else if (futureHeight < tideLevelMeters - 0.001f) {
