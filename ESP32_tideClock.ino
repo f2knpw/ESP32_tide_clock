@@ -106,6 +106,9 @@ bool isDraining = false;
 
 bool HIGH_COEFF = true; // true = tide is always at coeff 120 (low tide -> rung 0, high tide -> maxTargetRungCoef120)
                         // false = tide is proportionnal to current tide coefficient
+const unsigned long HIGH_COEFF_AUTO_SYNC_MINUTES = 15UL * 60UL; // 15h max FR (set 18h for USA and to 25h max for a global daytime regime)
+unsigned long highCoeffCycleStartMillis = 0;
+bool highCoeffCycleTimerActive = false;
 
 // Facteur de lissage de l'échelle au changement de jour (0.0 = pas de saut, 1.0 = remplacement immédiat)
 const float DAILY_SCALE_BLEND_ALPHA = 0.25f;
@@ -126,8 +129,8 @@ bool pendingTheoreticalInit = false;   // true if API/NTP was not ready during s
 
 // --- physical ladder on the 3d model ---
 const int TOTAL_RUNGS = 24;
-const float MEAN_LEVEL_RUNG_INDEX = 6.5;                     // mid tide fixed to rung 7
-int maxTargetRungCoef120 = 2 * MEAN_LEVEL_RUNG_INDEX;     // high tide coef 120 = rung 14 (exact by construction)
+const float MEAN_LEVEL_RUNG_INDEX = 6.5;                     // mid tide fixed to rung 6.5
+int maxTargetRungCoef120 = 2 * MEAN_LEVEL_RUNG_INDEX;     // high tide coef 120 = rung 13 (exact by construction)
 float meanWaterLevelHeight = 0.0f;                        // today's mid tide level (m)
 float stepHeightPerRung     = 0.0f;                       // height per rung (m)
 bool  scaleValid            = false;
@@ -209,6 +212,7 @@ bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coef
 float convertHeightToRungIndex(float height);
 long convertFractionalRungToAbsoluteSteps(float fractionalRung, bool forEmptying);
 long convertRungToAbsoluteSteps(int targetRung, bool forEmptying);
+bool interpolateFromDailyExtrema(float totalMinutes, float& outHeight);
 float getInterpolatedWaterLevelAtMinutes(float totalMinutes);
 void updateCurrentTideLevel();
 void handleTideSchedule();
@@ -489,6 +493,7 @@ void loop() {
   // tide data refresh + periodic update (no blocking HTTP while pumps are in manual motion)
   if (currentState == STATE_NORMAL || currentState == STATE_IDLE) {
     handleTideSchedule();
+    handleHighCoeffAutoSync();
   }
 
   bool motorsMoving = false;
@@ -627,7 +632,7 @@ bool restorePositionsFromRTC() {
   }
 
   Serial.println("==========================================");
-  Serial.println("[RTC] Magic Number invalid -> will use theoretical position at boot.");
+    Serial.println("[RTC] Magic Number invalid -> will use theoretical position at boot.");
   Serial.println("==========================================");
   rtcWasNormal = 0;
   return false;
@@ -701,7 +706,72 @@ long convertFractionalRungToAbsoluteSteps(float fractionalRung, bool forEmptying
   return baseSteps + lroundf(fraction * static_cast<float>(currentRungSteps));
 }
 
+bool interpolateFromDailyExtrema(float totalMinutes, float& outHeight) {
+  if (!dailyExtremaValid || dailyExtremaCount < 2) {
+    return false;
+  }
+
+  float prevMinutes = -1.0f;
+  float prevHeight = 0.0f;
+  float nextMinutes = 99999.0f;
+  float nextHeight = 0.0f;
+  bool hasPrev = false;
+  bool hasNext = false;
+
+  for (int i = 0; i < dailyExtremaCount; i = i + 1) {
+    if (!dailyExtrema[i].valid) {
+      continue;
+    }
+    if (dailyExtrema[i].hour < 0 || dailyExtrema[i].minute < 0) {
+      continue;
+    }
+
+    float extMinutes = static_cast<float>(dailyExtrema[i].hour * 60 + dailyExtrema[i].minute);
+    float extHeight = dailyExtrema[i].height;
+    if (dailyExtrema[i].isHigh && dailyHighTideHeight > dailyLowTideHeight) {
+      extHeight = dailyHighTideHeight;
+    } else if (!dailyExtrema[i].isHigh && dailyHighTideHeight > dailyLowTideHeight) {
+      extHeight = dailyLowTideHeight;
+    }
+
+    if (extMinutes <= totalMinutes) {
+      if (!hasPrev || extMinutes > prevMinutes) {
+        prevMinutes = extMinutes;
+        prevHeight = extHeight;
+        hasPrev = true;
+      }
+    } else {
+      if (!hasNext || extMinutes < nextMinutes) {
+        nextMinutes = extMinutes;
+        nextHeight = extHeight;
+        hasNext = true;
+      }
+    }
+  }
+
+  if (hasPrev && hasNext && nextMinutes > prevMinutes) {
+    float ratio = (totalMinutes - prevMinutes) / (nextMinutes - prevMinutes);
+    if (ratio < 0.0f) {
+      ratio = 0.0f;
+    }
+    if (ratio > 1.0f) {
+      ratio = 1.0f;
+    }
+    outHeight = prevHeight + (nextHeight - prevHeight) * ratio;
+    return true;
+  }
+
+  return false;
+}
+
 float getInterpolatedWaterLevelAtMinutes(float totalMinutes) {
+  if (HIGH_COEFF) {
+    float extremaHeight = 0.0f;
+    if (interpolateFromDailyExtrema(totalMinutes, extremaHeight)) {
+      return extremaHeight;
+    }
+  }
+
   if (!hourlyLevelsValid) {
     return meanWaterLevelHeight;
   }
@@ -843,6 +913,7 @@ void stopDualPumps() {
 void startEmptyingProcess() {
   isHomed = false;
   isSynced = false;
+  highCoeffCycleTimerActive = false;
   rtcMagicNumber = 0;
   rtcWasNormal = 0;
 
@@ -1150,24 +1221,24 @@ bool calculateScaleFromTides(float highTideHeight, float lowTideHeight, int coef
     return false;
   }
 
-  if (blendWithPrevious && hasPreviousDayScale && scaleValid && HIGH_COEFF) {
+  if (blendWithPrevious && hasPreviousDayScale && scaleValid && !HIGH_COEFF) {
     float alpha = DAILY_SCALE_BLEND_ALPHA;
-    dailyLowTideHeight  = dailyLowTideHeight  + alpha * (lowTideHeight  - dailyLowTideHeight);
-    dailyHighTideHeight = dailyHighTideHeight + alpha * (highTideHeight - dailyHighTideHeight);
-    meanWaterLevelHeight = meanWaterLevelHeight + alpha * (newMean - meanWaterLevelHeight);
-    stepHeightPerRung    = stepHeightPerRung    + alpha * (newStep - stepHeightPerRung);
+    dailyLowTideHeight   = dailyLowTideHeight   + alpha * (lowTideHeight  - dailyLowTideHeight);
+    dailyHighTideHeight  = dailyHighTideHeight  + alpha * (highTideHeight - dailyHighTideHeight);
+    meanWaterLevelHeight = meanWaterLevelHeight + alpha * (newMean        - meanWaterLevelHeight);
+    stepHeightPerRung    = stepHeightPerRung    + alpha * (newStep        - stepHeightPerRung);
     Serial.printf("[SCALE] Blended with previous day (alpha=%.2f) -> Low=%.2f m, High=%.2f m\n",
                   alpha, dailyLowTideHeight, dailyHighTideHeight);
   } else {
-    dailyLowTideHeight  = lowTideHeight;
-    dailyHighTideHeight = highTideHeight;
+    dailyLowTideHeight   = lowTideHeight;
+    dailyHighTideHeight  = highTideHeight;
     meanWaterLevelHeight = newMean;
     stepHeightPerRung    = newStep;
     hasPreviousDayScale  = true;
   }
 
   scaleValid = true;
-  maxTargetRungCoef120 = 2 * MEAN_LEVEL_RUNG_INDEX;
+  maxTargetRungCoef120 = static_cast<int>(2.0f * MEAN_LEVEL_RUNG_INDEX);
 
   Serial.printf("[SCALE] Half tide (rung %f) : %.2f m | height/rung : %.3f m | Low tide Coef 120 (Rung 0) : %.2f m\n",
                 MEAN_LEVEL_RUNG_INDEX, meanWaterLevelHeight, stepHeightPerRung, meanWaterLevelHeight - halfRange120);
@@ -1184,17 +1255,22 @@ float convertHeightToRungIndex(float height) {
   if (HIGH_COEFF && (dailyHighTideHeight > dailyLowTideHeight)) {
     float span = dailyHighTideHeight - dailyLowTideHeight;
     float ratio = (height - dailyLowTideHeight) / span;
+    if (ratio < 0.0f) {
+      ratio = 0.0f;
+    }
+    if (ratio > 1.0f) {
+      ratio = 1.0f;
+    }
     fractionalRung = ratio * static_cast<float>(maxTargetRungCoef120);
   } else {
     float heightDifference = height - meanWaterLevelHeight;
     fractionalRung = static_cast<float>(MEAN_LEVEL_RUNG_INDEX) + (heightDifference / stepHeightPerRung);
-  }
-
-  if (isnan(fractionalRung) || fractionalRung < 0.0f) {
-    return 0.0f;
-  }
-  if (fractionalRung > static_cast<float>(TOTAL_RUNGS)) {
-    return static_cast<float>(TOTAL_RUNGS);
+    if (isnan(fractionalRung) || fractionalRung < 0.0f) {
+      fractionalRung = 0.0f;
+    }
+    if (fractionalRung > static_cast<float>(TOTAL_RUNGS)) {
+      fractionalRung = static_cast<float>(TOTAL_RUNGS);
+    }
   }
 
   return fractionalRung;
@@ -2092,4 +2168,34 @@ float getCurrentTideTargetRung() {
   float nowMinutes = static_cast<float>(timeInfo.tm_hour * 60 + timeInfo.tm_min) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
   float currentHeight = getInterpolatedWaterLevelAtMinutes(nowMinutes);
   return convertHeightToRungIndex(currentHeight);
+}
+
+void handleHighCoeffAutoSync() {
+  if (!HIGH_COEFF || currentState != STATE_NORMAL) {
+    highCoeffCycleTimerActive = false;
+    return;
+  }
+
+  if (isSynced) {
+    highCoeffCycleTimerActive = false;
+    return;
+  }
+
+  unsigned long nowMillis = millis();
+  if (!highCoeffCycleTimerActive) {
+    highCoeffCycleStartMillis = nowMillis;
+    highCoeffCycleTimerActive = true;
+    return;
+  }
+
+  unsigned long elapsedMillis = nowMillis - highCoeffCycleStartMillis;
+  unsigned long thresholdMillis = HIGH_COEFF_AUTO_SYNC_MINUTES * 60UL * 1000UL;
+
+  if (elapsedMillis >= thresholdMillis) {
+    isSynced = true;
+    highCoeffCycleTimerActive = false;
+    savePositionsToRTC();
+    Serial.printf("[AUTO-SYNC] Cycle complet (%lu min) écoulé en HIGH_COEFF -> isSynced = true.\n",
+                  HIGH_COEFF_AUTO_SYNC_MINUTES);
+  }
 }
