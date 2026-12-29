@@ -12,30 +12,15 @@ enum SystemState {
   STATE_CALIBRATING     // En cours de calibration étape par étape
 };
 
-struct TideExtremum {
-  bool valid;
-  bool isHigh;
-  int hour;
-  int minute;
-  float height;
-};
-
-const int MAX_DAILY_EXTREMA = 6;
-
 // Références aux variables et fonctions globales du .ino
 extern SystemState currentState;
 extern int currentCalibrationRung;
 extern bool hourlyLevelsValid;
-extern bool isSynced;
 extern int maxTargetRungCoef120;
-extern TideExtremum dailyExtrema[MAX_DAILY_EXTREMA];
-extern int dailyExtremaCount;
-extern bool dailyExtremaValid;
 extern float getCurrentTideTargetRung();
 extern float getInterpolatedWaterLevelAtMinutes(float minutes);
 extern void processCalibrationCommand(String command);
 extern void logCurrentSteppersStatus(const char* actionLabel);
-extern void setRungPosition(int rung);
 extern void setFractionalRungPosition(float rung);
 extern float getFractionalRungFromPosition(bool forEmptying);
 
@@ -120,17 +105,15 @@ const char HTML_INTERFACE[] PROGMEM = R"rawliteral(
       if (!item) {
         return '-';
       }
-      let label = 'low tide at ';
-      if (item.isHigh) {
-        label = 'high tide at ';
-      }
-      const hStr = String(item.hour).padStart(2, '0');
-      const mStr = String(item.minute).padStart(2, '0');
+      const label = item.isHigh ? 'high tide at ' : 'low tide at ';
       const valStr = Number(item.height).toFixed(2) + ' m';
-      if (item.hour >= 0 && item.minute >= 0) {
-        return label + ' ' + hStr + ':' + mStr + ' | height: ' + valStr;
+      if (item.hour >= 0 && item.hour <= 23 && item.minute >= 0 && item.minute <= 59) {
+        const hStr = String(item.hour).padStart(2, '0');
+        const mStr = String(item.minute).padStart(2, '0');
+        const daySuffix = item.dayOffset > 0 ? ' (J+1)' : '';
+        return label + hStr + ':' + mStr + daySuffix + ' | height: ' + valStr;
       }
-      return label + ' | height: ' + valStr;
+      return label + '--:-- | height: ' + valStr;
     }
 
     function updateStatus() {
@@ -236,10 +219,7 @@ void handleStatus() {
 
   float activeRung = getFractionalRungFromPosition(false);
   float scheduleTargetRung = getCurrentTideTargetRung();
-  bool targetRungValid = false;
-  if (scheduleTargetRung >= 0.0f) {
-    targetRungValid = true;
-  }
+  bool targetRungValid = (scheduleTargetRung >= 0.0f);
 
   bool tideValid = false;
   float tideLevelMeters = 0.0f;
@@ -255,32 +235,20 @@ void handleStatus() {
     }
   }
 
-  String syncedJson = "false";
-  if (isSynced) {
-    syncedJson = "true";
-  }
-
-  String targetRungValidJson = "false";
-  if (targetRungValid) {
-    targetRungValidJson = "true";
-  }
-
-  String tideValidJson = "false";
-  if (tideValid) {
-    tideValidJson = "true";
-  }
-
   int prevIdx = -1;
-  int prevMinutes = -1;
+  int prevMinutes = -1000000;
   int nextIdx = -1;
   int nextMinutes = 1000000;
 
   if (dailyExtremaValid && nowMinutesInt >= 0) {
     for (int i = 0; i < dailyExtremaCount; i = i + 1) {
       if (!dailyExtrema[i].valid) continue;
-      if (dailyExtrema[i].hour < 0 || dailyExtrema[i].minute < 0) continue;
+      if (dailyExtrema[i].hour < 0 || dailyExtrema[i].hour > 23 ||
+          dailyExtrema[i].minute < 0 || dailyExtrema[i].minute > 59) continue;
 
-      int extremumMinutes = dailyExtrema[i].hour * 60 + dailyExtrema[i].minute;
+      int extremumMinutes = dailyExtrema[i].dayOffset * 1440 +
+                            dailyExtrema[i].hour * 60 +
+                            dailyExtrema[i].minute;
 
       if (extremumMinutes <= nowMinutesInt) {
         if (extremumMinutes > prevMinutes) {
@@ -297,17 +265,13 @@ void handleStatus() {
   }
 
   if (nextIdx >= 0 && nextIdx < dailyExtremaCount) {
-    if (dailyExtrema[nextIdx].isHigh) {
-      tideTrendStr = "UP";
-    } else {
-      tideTrendStr = "DOWN";
-    }
+    tideTrendStr = dailyExtrema[nextIdx].isHigh ? "UP" : "DOWN";
   } else if (tideValid) {
     float nowMinutesFloat = static_cast<float>(nowMinutesInt) + (static_cast<float>(timeInfo.tm_sec) / 60.0f);
     float futureHeight = getInterpolatedWaterLevelAtMinutes(nowMinutesFloat + static_cast<float>(TIDE_UPDATE_MINUTES));
-    if (futureHeight > tideLevelMeters + 0.001f) {
+    if (futureHeight > tideLevelMeters + 0.0001f) {
       tideTrendStr = "UP";
-    } else if (futureHeight < tideLevelMeters - 0.001f) {
+    } else if (futureHeight < tideLevelMeters - 0.0001f) {
       tideTrendStr = "DOWN";
     } else {
       tideTrendStr = "FLAT";
@@ -316,9 +280,7 @@ void handleStatus() {
 
   String nearestJson = "[";
   int addedCount = 0;
-  int selectedIndices[2];
-  selectedIndices[0] = prevIdx;
-  selectedIndices[1] = nextIdx;
+  int selectedIndices[2] = { prevIdx, nextIdx };
 
   for (int k = 0; k < 2; k = k + 1) {
     int idx = selectedIndices[k];
@@ -326,11 +288,8 @@ void handleStatus() {
       if (addedCount > 0) {
         nearestJson += ",";
       }
-      String isHighStr = "false";
-      if (dailyExtrema[idx].isHigh) {
-        isHighStr = "true";
-      }
-      nearestJson += "{\"isHigh\":" + isHighStr +
+      nearestJson += "{\"isHigh\":" + String(dailyExtrema[idx].isHigh ? "true" : "false") +
+                     ",\"dayOffset\":" + String(dailyExtrema[idx].dayOffset) +
                      ",\"hour\":" + String(dailyExtrema[idx].hour) +
                      ",\"minute\":" + String(dailyExtrema[idx].minute) +
                      ",\"height\":" + String(dailyExtrema[idx].height, 2) + "}";
@@ -342,14 +301,14 @@ void handleStatus() {
   String json = "{";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
   json += "\"state\":\"" + stateStr + "\",";
-  json += "\"isSynced\":" + syncedJson + ",";
+  json += "\"isSynced\":" + String(isSynced ? "true" : "false") + ",";
   json += "\"rung\":" + String(activeRung, 2) + ",";
   json += "\"targetRung\":" + String(scheduleTargetRung, 2) + ",";
-  json += "\"targetRungValid\":" + targetRungValidJson + ",";
+  json += "\"targetRungValid\":" + String(targetRungValid ? "true" : "false") + ",";
   json += "\"maxRung\":" + String(maxTargetRungCoef120) + ",";
   json += "\"tideLevel\":" + String(tideLevelMeters, 2) + ",";
   json += "\"tideTrend\":\"" + tideTrendStr + "\",";
-  json += "\"tideValid\":" + tideValidJson + ",";
+  json += "\"tideValid\":" + String(tideValid ? "true" : "false") + ",";
   json += "\"nearestTides\":" + nearestJson;
   json += "}";
 
